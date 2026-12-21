@@ -91,3 +91,19 @@ fn a_control_redo_of_a_converted_dng_answers_with_its_refusal_or_its_result() {
     assert!(reply["result"].get("redone").is_some(), "the redo's own result, not a pending one: {reply}");
     assert_eq!(h.app.session.catalog.photo(id).unwrap().library_file(), Some(dng.as_str()));
 }
+
+/// A refused redo whose control caller stopped waiting (its reply timed out) is still told in the window.
+#[test]
+fn a_refused_redo_nobody_waits_for_is_toasted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut h, _, dng) = converted_and_undone(dir.path());
+    std::fs::write(&dng, b"other pixels").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    drop(rx);
+    h.app.tasks.reply_later = Some(tx);
+    h.app.ui.toast = None;
+    h.app.run("edit.redo", json!({})).unwrap();
+    assert!(h.step_until(T, |h| h.app.tasks.is_empty()), "the check ended");
+    let toast = crate::panels::shown_toast(&h.app.ui, h.app.tick_now()).map(|t| t.0).unwrap_or_default();
+    assert!(toast.contains("DNG changed"), "{toast:?}");
+}
