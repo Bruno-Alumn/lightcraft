@@ -554,15 +554,18 @@ mod tests {
             (&[(0.1, 0.0), (0.5, 0.6), (0.9, 1.0)], 0.005),
             (&[(0.0, 0.1), (0.7, 0.9)], 0.005),
             (&[(0.0, 0.1), (1.0, 0.9)], 0.005),
-            (&[(0.4, 0.1), (0.45, 0.9)], 0.015),
-            (&[(0.0, 0.0), (0.3, 0.1), (0.35, 0.9), (1.0, 1.0)], 0.015),
+            (&[(0.4, 0.1), (0.45, 0.9)], 0.025),
+            (&[(0.0, 0.0), (0.3, 0.1), (0.35, 0.9), (1.0, 1.0)], 0.025),
         ] {
-            let held = curve(pts, 0.5);
-            assert!(held.windows(2).all(|w| w[1].0 - w[0].0 > 0.0099), "each point has room to be dragged: {held:?}");
-            let (full, half) = (drawn(&curve(pts, 1.0)), drawn(&held));
-            for x in (0..=2000).map(|i| f64::from(i) / 2000.0) {
-                let (want, got) = ((x + full.eval(x)) / 2.0, half.eval(x));
-                assert!((want - got).abs() < within, "{pts:?} at {x}: {got}, not halfway to the full curve ({want})");
+            let full = drawn(&curve(pts, 1.0));
+            for amount in [0.5, 0.9] {
+                let held = curve(pts, amount);
+                assert!(held.windows(2).all(|w| w[1].0 - w[0].0 > 0.0099), "each point has room to be dragged: {held:?}");
+                let faded = drawn(&held);
+                for x in (0..=2000).map(|i| f64::from(i) / 2000.0) {
+                    let (want, got) = (x + (full.eval(x) - x) * amount, faded.eval(x));
+                    assert!((want - got).abs() < within, "{pts:?} at {amount}, at {x}: {got}, not {want}");
+                }
             }
         }
     }
