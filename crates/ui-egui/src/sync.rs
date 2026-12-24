@@ -613,7 +613,12 @@ pub(crate) fn ending_run(app: &mut LightcraftApp, name: &str, (done, total): (us
     let (tx, rx) = std::sync::mpsc::channel();
     let guard = app.session.activity.start("sync", "Synchronizing folder", Cancel::Flag(progress.files.cancel.clone()));
     guard.detail(name);
-    let (_, commit) = SyncJob::start(&mut app.session, FolderChanges::default(), SyncChoice::default()).expect("nothing to ready");
+    // (it was asked for with the library's photos as they are now)
+    let file = |p: &Arc<lightcraft_catalog::Photo>| Some(lightcraft_engine::sync::FolderPhoto { id: p.id.0, path: p.library_file()?.to_string() });
+    let mut changes = FolderChanges::default();
+    changes.metadata = app.session.catalog.photos().filter_map(file).collect();
+    let choice = SyncChoice { read_metadata: true, ..Default::default() };
+    let (_, commit) = SyncJob::start(&mut app.session, changes, choice).expect("nothing to ready");
     app.sync_run = Some(SyncRun {
         name: name.to_string(),
         library: app.session.library_generation(),
