@@ -186,11 +186,13 @@ fn curve_points(param: &Plist) -> Option<Vec<(f64, f64)>> {
 /// of a corner holds flat beyond its end, and that part fades too, so it is no longer flat: it gets a point of its own
 /// at the corner. A point close to the end on either side keeps the bend there from reaching into the rest of the curve.
 /// The curve drawn through faded points is not the faded curve (beside a steep part it can be far from it), so points are
-/// added where the two would differ by more than half an 8-bit step.
+/// added where the two would differ by more than half an 8-bit step, as far as they can stand apart enough to be edited.
 fn faded(pts: &[(f64, f64)], opacity: f64) -> Vec<(f64, f64)> {
+    // the curve editor keeps points this far apart in x
+    const GAP: f64 = 0.01;
     let mut xs: Vec<f64> = pts.iter().map(|p| p.0).collect();
     if let (true, [first, second, ..], [.., before, last]) = (opacity < 1.0, pts, pts) {
-        let near = |room: f64| (room / 2.0).min(1.0 / 256.0);
+        let near = |room: f64| (room / 2.0).min(2.0 * GAP);
         if first.0 > 0.0 {
             xs.extend([0.0, first.0 - near(first.0), first.0 + near(second.0 - first.0)]);
         }
@@ -201,14 +203,13 @@ fn faded(pts: &[(f64, f64)], opacity: f64) -> Vec<(f64, f64)> {
     }
     let curve = lightcraft_color::spline::MonotoneCurve::new(pts);
     let fade = |x: f64| (x, x + (curve.eval(x) - x) * opacity);
-    // (each round halves the intervals that need it; the narrowest it can get to is still far wider than the distance at
-    // which a curve takes two points for one)
-    for _ in 0..12 {
+    // each round halves the intervals that need it
+    loop {
         let drawn = lightcraft_color::spline::MonotoneCurve::new(&xs.iter().map(|x| fade(*x)).collect::<Vec<_>>());
         let off = |x: f64| (drawn.eval(x) - fade(x).1).abs() > 0.5 / 255.0;
         let more: Vec<f64> = xs
             .windows(2)
-            .filter(|w| w[1] - w[0] > 1e-6 && [0.25, 0.5, 0.75].iter().any(|t| off(w[0] + (w[1] - w[0]) * t)))
+            .filter(|w| w[1] - w[0] >= 2.0 * GAP && [0.25, 0.5, 0.75].iter().any(|t| off(w[0] + (w[1] - w[0]) * t)))
             .map(|w| f64::midpoint(w[0], w[1]))
             .collect();
         if more.is_empty() {
@@ -543,22 +544,25 @@ mod tests {
             let lmp = look(&layer("CurveLayer", amount, "Normal", &[("MIPLCurveEffect", rgb)], ""), "");
             let i = read_presets("Curve.lmp", lmp.as_bytes(), None).unwrap().remove(0);
             let held = i.preset.settings["curve"]["master"].as_array().unwrap().clone();
-            let held: Vec<_> = held.iter().map(|p| (p["x"].as_f64().unwrap(), p["y"].as_f64().unwrap())).collect();
-            lightcraft_color::spline::MonotoneCurve::new(&held)
+            held.iter().map(|p| (p["x"].as_f64().unwrap(), p["y"].as_f64().unwrap())).collect::<Vec<_>>()
         };
-        // ends moved in from the corners, on one side or both, and a curve from corner to corner; then steep ones
-        for pts in [
-            &[(0.2, 0.2), (0.8, 0.8)][..],
-            &[(0.1, 0.0), (0.5, 0.6), (0.9, 1.0)],
-            &[(0.0, 0.1), (0.7, 0.9)],
-            &[(0.0, 0.1), (1.0, 0.9)],
-            &[(0.4, 0.1), (0.41, 0.9)],
-            &[(0.0, 0.0), (0.3, 0.1), (0.35, 0.9), (1.0, 1.0)],
+        let drawn = |points: &[(f64, f64)]| lightcraft_color::spline::MonotoneCurve::new(points);
+        // ends moved in from the corners, on one side or both, and a curve from corner to corner; then steep ones, which
+        // points far enough apart to be edited follow less closely
+        for (pts, within) in [
+            (&[(0.2, 0.2), (0.8, 0.8)][..], 0.005),
+            (&[(0.1, 0.0), (0.5, 0.6), (0.9, 1.0)], 0.005),
+            (&[(0.0, 0.1), (0.7, 0.9)], 0.005),
+            (&[(0.0, 0.1), (1.0, 0.9)], 0.005),
+            (&[(0.4, 0.1), (0.45, 0.9)], 0.015),
+            (&[(0.0, 0.0), (0.3, 0.1), (0.35, 0.9), (1.0, 1.0)], 0.015),
         ] {
-            let (full, half) = (curve(pts, 1.0), curve(pts, 0.5));
+            let held = curve(pts, 0.5);
+            assert!(held.windows(2).all(|w| w[1].0 - w[0].0 > 0.0099), "each point has room to be dragged: {held:?}");
+            let (full, half) = (drawn(&curve(pts, 1.0)), drawn(&held));
             for x in (0..=2000).map(|i| f64::from(i) / 2000.0) {
                 let (want, got) = ((x + full.eval(x)) / 2.0, half.eval(x));
-                assert!((want - got).abs() < 0.005, "{pts:?} at {x}: {got}, not halfway to the full curve ({want})");
+                assert!((want - got).abs() < within, "{pts:?} at {x}: {got}, not halfway to the full curve ({want})");
             }
         }
     }
