@@ -317,6 +317,13 @@ impl<'a> Placer<'a> {
         Ok(if sub.is_empty() { base } else { join_path(&base, &sub) })
     }
 
+    /// `path` is a file of this batch from now on.
+    fn claim(&mut self, path: &str) {
+        if self.taken.insert(path.to_string()) {
+            self.taken_folded.entry(fold_key(path)).or_default().push(path.to_string());
+        }
+    }
+
     /// Place photo `photo`'s export result (file `name`, its original in `source_dir`): write it
     /// and record the outcome. `Err` only when it failed and `stop_on_error` is set.
     pub(super) fn place(
@@ -388,9 +395,13 @@ impl<'a> Placer<'a> {
                             Err(err) => return Err(format!("{file}: {err}")),
                         }
                     } else {
+                        // (each name is the batch's as soon as it is written: when a sidecar then fails, the next photo of
+                        // the same name must not replace the image)
                         (self.write)(&file, &e.bytes)?;
+                        self.claim(&file);
                         for (p, (_, bytes)) in files[1..].iter().zip(&e.sidecars) {
                             (self.write)(p, bytes)?;
+                            self.claim(p);
                         }
                         return Ok(Some(files));
                     }
@@ -408,9 +419,8 @@ impl<'a> Placer<'a> {
                 let path = &file;
                 let sidecars = files[1..].to_vec();
                 for f in &files {
-                    self.taken_folded.entry(fold_key(f)).or_default().push(f.clone());
+                    self.claim(f);
                 }
-                self.taken.extend(files);
                 let mut entry = json!({"path": path, "width": e.width, "height": e.height, "bytes": e.bytes.len(), "sidecars": sidecars});
                 if let Some(why) = &e.gpu_fallback {
                     entry["gpuFallback"] = json!(why);

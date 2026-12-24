@@ -2366,6 +2366,33 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
     }
 }
 
+/// Also when the first one's sidecar can't be written: its image is there, and only its own.
+#[test]
+fn an_image_whose_sidecar_failed_is_not_replaced_by_the_next_photo_of_its_name() {
+    let guard = crate::originals::OriginalGuard::default();
+    let o = ExportOptions { conflict: Conflict::Overwrite, ..Default::default() };
+    let to = Destination { dir: "out".into(), exact: None };
+    let mut images = Vec::new();
+    let mut write = |p: &str, _: &[u8]| {
+        if p.ends_with(".xmp") && images.len() == 1 {
+            return Err("the disk said no".to_string());
+        }
+        if p.ends_with(".jpg") {
+            images.push(p.to_string());
+        }
+        Ok(())
+    };
+    let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), false);
+    for i in 1..=2 {
+        let e = image_with_sidecars(vec![("xmp", b"edits".to_vec())]);
+        placer.place(lightcraft_catalog::PhotoId(i), "image.jpg".into(), None, None, &guard, Ok(e)).unwrap();
+    }
+    let out = std::mem::take(&mut placer.out);
+    drop(placer);
+    assert!(out[0].get("error").is_some() && out[1].get("path").is_some(), "{out:?}");
+    assert!(images.len() == 2 && images[0] != images[1], "{images:?}");
+}
+
 /// With Overwrite, a name already on disk is still written over, and with Skip it is still
 /// skipped: the batch's own names don't change the policy for files that were there before.
 #[test]

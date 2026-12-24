@@ -34,8 +34,12 @@
 
 ### An agent's export in the app goes on after a photo that fails
 - `app.export` for several photos in the running app, without `background: true`, stopped at the first photo it
-  couldn't export (a missing original, for one) and didn't say which files it had written. It now exports the rest
-  and lists the failed photo with its error, as the **Export** dialog and headless exports do (issue #6736).
+  couldn't export (a missing original, for one) and didn't say which files it had written. When a photo fails while
+  the photos are exported, the rest is now exported too, and the answer is a success that lists the failed photo with
+  its error, as with the **Export** dialog and headless exports. It is an error when every photo failed, or when the
+  export can't start at all (issue #6736).
+- With **Overwrite**, an exported image whose XMP sidecar couldn't be written is no longer replaced by the next photo
+  of the same name in that export; that one gets a number.
 
 ### Locate Missing File reads the exposure of a photo that was never read
 - A Lightroom catalog import keeps a photo whose file was not there as a record without shutter speed, aperture,

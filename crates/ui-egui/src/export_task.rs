@@ -704,6 +704,11 @@ mod tests {
         let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
         assert!(toast.contains(crate::i18n::tr(&warning)), "{toast}");
         assert_eq!(written.lock().unwrap().len(), 1);
+
+        let files = json!({"files": [{"path": "a.png"}, {"photo": 2, "file": "b.png", "error": "the disk said no"}]});
+        crate::panels::grid::preset_export_done(&mut app, &ctx, Ok(files), None);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains("1 of 2") && toast.contains("the disk said no"), "{toast}");
     }
 
     /// Issue #3033: the toast says which quality a size limit settled on (the lowest of the batch)
