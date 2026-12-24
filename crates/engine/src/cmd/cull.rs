@@ -109,7 +109,9 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     let regrouped: std::collections::HashSet<PhotoId> = auto.iter().map(|i| rows[*i].0).collect();
     let next = s.catalog.photos().filter(|p| !regrouped.contains(&p.id)).filter_map(|p| p.analysis.and_then(|a| a.group)).max().unwrap_or(0) + 1;
     let shot = |i: usize| s.catalog.photo(rows[i].0).and_then(|p| p.copy_of).unwrap_or(rows[i].0);
-    let group_of = group_bursts(&rows, &auto, shot, next, gap, same);
+    // (a copy of a photo arranged by hand joins no other burst: the photo is not in it)
+    let grouped: Vec<usize> = auto.iter().copied().filter(|i| by_hand(shot(*i)).is_none()).collect();
+    let group_of = group_bursts(&rows, &grouped, shot, next, gap, same);
     let mut best: std::collections::HashMap<u32, (usize, f32)> = Default::default();
     for (i, g) in group_of.iter().enumerate() {
         if let Some(g) = g {

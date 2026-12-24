@@ -334,3 +334,26 @@ fn a_virtual_copy_between_look_alikes_does_not_part_them() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// The person put the photo in a burst of its own: its copy doesn't take that shot back to the photo's look-alike.
+#[test]
+fn a_copy_of_a_photo_arranged_by_hand_joins_no_other_burst() {
+    let dir = burst_files("copy-by-hand", 0);
+    let mut s = Session::new().with_fs();
+    let paths = ["s0_1_sharp.png", "s0_2_soft.png"].map(|f| dir.join(f).to_string_lossy().into_owned());
+    s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).collect();
+    for id in &ids {
+        s.commit("t", Op::SetCaptured { id: *id, captured: Some("2026-05-01T10:00:00".into()) }).unwrap();
+    }
+    let alone = mv(&mut s, json!({"ids": [ids[0].0], "burst": "new"}))["burst"].clone();
+    let made = s.execute("photo.virtualCopy", &json!({"ids": [ids[0].0]})).unwrap();
+    let copy = PhotoId(made["ids"][0].as_u64().unwrap());
+    s.catalog.apply(Op::SetAnalysis { id: copy, analysis: None }).unwrap();
+    let r = s.execute("photo.analyze", &json!({"ids": [ids[0].0, ids[1].0, copy.0]})).unwrap();
+    assert_eq!(json!(an(&s, ids[0]).group), alone, "{r}");
+    assert_eq!((an(&s, ids[1]).group, an(&s, copy).group), (None, None), "{r}");
+    let r = s.execute("photo.analyze", &json!({"ids": [ids[0].0, ids[1].0, copy.0], "resetBursts": true})).unwrap();
+    assert!(an(&s, copy).group.is_some() && an(&s, copy).group == an(&s, ids[1]).group, "they do look alike: {r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
