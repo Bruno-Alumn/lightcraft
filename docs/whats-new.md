@@ -87,7 +87,8 @@
   stops them; a stopped one is answered with an error. A synchronize asked for while another one or an import
   runs is refused (issue #6688).
 - A photo you relink or remove while its folder is being synchronized is left as it is, and one you edit keeps the edit
-  instead of taking what its sidecar says.
+  instead of taking what its sidecar says. Opening another library stops a scan or synchronize still at work, and Auto
+  Import waits for them.
 
 ### An imported look's curve fades with its layer all the way to the ends
 - A Luminar look (`.lmp`) with a tone curve on a layer below 100 % opacity, whose ends were moved in from the corners,

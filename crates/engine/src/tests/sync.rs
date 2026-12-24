@@ -1061,6 +1061,28 @@ fn a_photo_edited_while_its_folder_is_synchronized_keeps_the_edit() {
     assert_eq!((r.read, r.failed.len()), (0, 1), "and the report says so: {r:?}");
 }
 
+/// A focus point the app reads in the background is no edit: the sidecar is still read, and the point stays.
+#[test]
+fn a_focus_point_stored_while_a_folder_is_synchronized_is_not_an_edit() {
+    let dir = Scratch::new("focus-mid");
+    let mut s = library(&dir);
+    write_sidecar(&dir.path("trip/a.png"), 5, Duration::ZERO);
+    let choice = crate::sync::SyncChoice { read_metadata: true, ..Default::default() };
+    let (steps, mut commit) = readied(&mut s, &dir, choice);
+    let photo = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap();
+    let (a, mut meta) = (photo.id, photo.meta.clone());
+    let rect = lightcraft_meta::Rect { x0: 0.4, y0: 0.4, x1: 0.5, y1: 0.5 };
+    meta.focus = Some(lightcraft_meta::FocusPoint { rect, mode: None, area: None, tracking: None });
+    s.apply_system(lightcraft_catalog::Op::SetMeta { id: a, meta: Box::new(meta) }).unwrap();
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let r = commit.finish(&mut s);
+    assert_eq!((r.read, r.failed.len()), (1, 0), "{r:?}");
+    let photo = s.catalog.photo(a).unwrap();
+    assert!(photo.rating == 5 && photo.meta.focus.is_some(), "{photo:?}");
+}
+
 /// A photo that came in while the synchronize scanned was not there to compare with when it was asked for.
 #[test]
 fn the_sidecar_of_a_photo_added_since_a_synchronize_was_asked_for_is_not_read() {

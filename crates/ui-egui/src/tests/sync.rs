@@ -785,6 +785,51 @@ fn an_agents_synchronize_cut_short_by_another_library_is_answered_with_an_error(
     assert!(r["ok"] == false && r["error"].to_string().contains("library"), "{r}");
 }
 
+/// What still works for a library that was closed is told to stop at once, and not only when its folder is read to the end.
+#[test]
+fn an_agents_scan_and_synchronize_stop_when_another_library_is_opened() {
+    let dir = Scratch::new("agent-library-stop");
+    let mut h = changed_folder(&dir);
+    let stopping = |h: &Headless| h.app.session.activity.list().iter().all(|r| r.cancelling);
+    let (answer, gate) = ask_with_reads_held(&mut h, "folder.scanChanges", json!({"path": dir.path("trip")}));
+    assert!(!stopping(&h));
+    h.app.session.open_library(dir.0.join("Other"), false).unwrap();
+    assert!(h.step_until(T, |h| stopping(h)), "while its reads are still held");
+    gate.store(true, Ordering::Relaxed);
+    let r = answered(&mut h, &answer);
+    assert!(r["ok"] == false && r["error"].to_string().contains("another library"), "{r}");
+
+    let run = crate::sync::stall_run(&mut h.app, "trip");
+    h.step();
+    assert!(!stopping(&h));
+    h.app.session.open_library(dir.0.join("Third"), false).unwrap();
+    assert!(h.step_until(T, |h| stopping(h)));
+    drop(run);
+    h.app.sync_run = None;
+}
+
+/// An import it starts during the scan would make the synchronize fail after it.
+#[test]
+fn auto_import_waits_for_an_agents_synchronize_that_scans() {
+    let dir = Scratch::new("agent-auto-import");
+    let mut h = changed_folder(&dir);
+    std::fs::create_dir_all(dir.path("watch")).unwrap();
+    let (answer, gate) = ask_with_reads_held(&mut h, "folder.synchronize", json!({"path": dir.path("trip")}));
+    h.app.session.import_defaults.auto_folder = Some(dir.path("watch"));
+    let listing = |h: &Headless| h.app.tasks.is_running("Auto Import");
+    // (due now, if nothing holds it back)
+    h.app.ui.auto_import_at = -100.0;
+    for _ in 0..5 {
+        h.step();
+        assert!(!listing(&h), "the folder is scanned");
+    }
+    gate.store(true, Ordering::Relaxed);
+    let r = answered(&mut h, &answer);
+    assert_eq!(r["result"]["imported"], 1, "{r}");
+    assert!(h.step_until(T, |h| listing(h)), "and goes on after it");
+    h.app.session.import_defaults.auto_folder = None;
+}
+
 #[test]
 fn an_agents_synchronize_says_how_many_photos_kept_their_own_profile() {
     use lightcraft_engine::sidecar::{DevelopPatch, SidecarData};

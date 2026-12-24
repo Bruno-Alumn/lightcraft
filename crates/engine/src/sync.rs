@@ -394,6 +394,7 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
 /// and what a sidecar is compared with. Detector-made regions (unnamed, marked as detector output)
 /// are ignored, so background detection does not make a scan stale. A change to them that went
 /// through the undo history is caught by [`Session::detector_region_edits`] instead, not here.
+/// So is the camera's focus point: the app reads those in the background, and nobody edits one.
 fn same_for_sync(a: &Arc<Photo>, b: &Arc<Photo>) -> bool {
     if Arc::ptr_eq(a, b) {
         return true;
@@ -401,6 +402,7 @@ fn same_for_sync(a: &Arc<Photo>, b: &Arc<Photo>) -> bool {
     let meta = |p: &Photo| {
         let mut meta = p.meta.clone();
         meta.regions.retain(|r| !crate::cmd::face_detect::detector_made(r));
+        meta.focus = None;
         meta
     };
     (&a.source, a.deleted, a.local, a.copy_of, &a.content_hash, a.file_size, a.rating, a.flag, a.label, &a.captured, &a.edited, &a.develop)

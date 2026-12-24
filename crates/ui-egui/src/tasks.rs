@@ -12,7 +12,7 @@ use crate::LightcraftApp;
 type Finish = Box<dyn FnOnce(&mut LightcraftApp, &egui::Context) + Send>;
 
 /// Writes how far a task is into its row.
-type Follow = Box<dyn Fn(&lightcraft_engine::activity::TaskGuard) + Send>;
+type Follow = Box<dyn Fn(&LightcraftApp, &lightcraft_engine::activity::TaskGuard) + Send>;
 
 struct Task {
     label: String,
@@ -88,7 +88,7 @@ pub fn spawn_tracked<T: Send + 'static>(
 
 /// Every frame until the task just started is done, `each` brings its row up to date: for work that counts what it did
 /// itself, rather than through the handle [`spawn_tracked`] gives it.
-pub(crate) fn follow(app: &mut LightcraftApp, each: impl Fn(&lightcraft_engine::activity::TaskGuard) + Send + 'static) {
+pub(crate) fn follow(app: &mut LightcraftApp, each: impl Fn(&LightcraftApp, &lightcraft_engine::activity::TaskGuard) + Send + 'static) {
     if let Some(task) = app.tasks.running.last_mut() {
         task.follow = Some(Box::new(each));
     }
@@ -132,7 +132,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             Err(TryRecvError::Empty) => {
                 let task = &app.tasks.running[i];
                 if let (Some(follow), Some(guard)) = (&task.follow, &task.guard) {
-                    follow(guard);
+                    follow(app, guard);
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 }
                 i += 1;

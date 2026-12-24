@@ -336,6 +336,13 @@ fn still_current(app: &mut LightcraftApp, path: &str, changes: FolderChanges) ->
     current
 }
 
+/// Whether a folder is being scanned, for the dialog or for a control request, or synchronized: Auto Import waits, since
+/// a synchronize can't start while photos are imported.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn busy(app: &LightcraftApp) -> bool {
+    app.sync.is_some() || app.sync_run.is_some() || app.tasks.is_running(LOOKING)
+}
+
 /// Whether a synchronize can start now; else why not.
 fn can_run(app: &LightcraftApp) -> Result<(), String> {
     if app.sync_run.is_some() {
@@ -370,6 +377,7 @@ fn start_run(app: &mut LightcraftApp, name: &str, changes: FolderChanges, choice
     guard.detail(name);
     app.sync_run = Some(SyncRun {
         name: name.to_string(),
+        library: app.session.library_generation(),
         progress,
         crashed,
         rx,
@@ -498,7 +506,7 @@ fn scan_for(
     let library = app.session.library_generation();
     let progress = Arc::new(SyncProgress::default());
     let cancel = progress.files.cancel.clone();
-    let stopped = cancel.clone();
+    let (stopped, stop) = (cancel.clone(), cancel.clone());
     let (counted, name) = (progress.clone(), input.folder().to_string());
     let work = move |_| lightcraft_engine::guard::catch("sync", || scan_with_mode(input, &progress, mode));
     let done = move |app: &mut LightcraftApp, _: &egui::Context, scanned: Result<FolderChanges, String>| {
@@ -512,7 +520,11 @@ fn scan_for(
         end(app, scanned);
     };
     crate::tasks::spawn_tracked(app, LOOKING, "sync", cancel, work, done)?;
-    crate::tasks::follow(app, move |row| {
+    crate::tasks::follow(app, move |app, row| {
+        if app.session.library_generation() != library {
+            // (nobody can use the scan of a library that was closed)
+            stop.store(true, Ordering::Relaxed);
+        }
         let (done, total, detail) = scan_row(&counted, &name);
         row.progress(done, total);
         row.detail(&detail);
@@ -524,6 +536,8 @@ fn scan_for(
 /// between frames ([`poll_run`]).
 pub struct SyncRun {
     name: String,
+    /// The library it was started for ([`lightcraft_engine::Session::library_generation`]).
+    library: u64,
     progress: Arc<SyncProgress>,
     /// The work ended in a panic (logged).
     crashed: Arc<std::sync::atomic::AtomicBool>,
@@ -573,6 +587,7 @@ pub(crate) fn stall_run(app: &mut LightcraftApp, name: &str) -> Box<dyn std::any
     guard.detail(name);
     app.sync_run = Some(SyncRun {
         name: name.to_string(),
+        library: app.session.library_generation(),
         progress,
         crashed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         rx,
@@ -601,6 +616,7 @@ pub(crate) fn ending_run(app: &mut LightcraftApp, name: &str, (done, total): (us
     let (_, commit) = SyncJob::start(&mut app.session, FolderChanges::default(), SyncChoice::default()).expect("nothing to ready");
     app.sync_run = Some(SyncRun {
         name: name.to_string(),
+        library: app.session.library_generation(),
         progress,
         crashed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         rx,
@@ -638,6 +654,10 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     if run.guard.is_cancelled() {
         run.stopping = true;
     }
+    if run.library != app.session.library_generation() {
+        // another library was opened, and nothing more of this can go in
+        run.cancel();
+    }
     let (done, total) = run.counts();
     run.guard.progress(done as u64, total as u64);
     let mut steps = Vec::new();
@@ -650,6 +670,7 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     };
     let Some(mut commit) = run.commit.take() else { return };
     let (mut not_saved, mut kept) = (Vec::new(), 0);
+    let stepped = !steps.is_empty();
     for step in steps {
         // (a step that went in but couldn't be saved — a full disk — is said at the end)
         match app.session.execute_fn("folder.synchronize", |s| {
@@ -659,6 +680,10 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
             Ok(v) => kept += crate::app::kept_own_profile_count(&v),
             Err(e) => not_saved.push(e.to_string()),
         }
+    }
+    if stepped && !app.ui.mask_overlay_hidden.is_empty() {
+        // (a sidecar can replace masks: a new one that takes the number of one that is gone must not start hidden)
+        crate::panels::masking::forget_missing_overlays(app);
     }
     let Some(run) = app.sync_run.as_mut() else { return };
     run.not_saved.extend(not_saved);
@@ -683,9 +708,6 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
         not_saved.push(e.to_string());
     }
     let r = report.unwrap_or_default();
-    if !app.ui.mask_overlay_hidden.is_empty() {
-        crate::panels::masking::forget_missing_overlays(app);
-    }
     for (path, e) in &r.failed {
         log::warn!("synchronize {name}: {path}: {e}");
     }
