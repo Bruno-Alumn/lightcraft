@@ -185,6 +185,8 @@ fn curve_points(param: &Plist) -> Option<Vec<(f64, f64)>> {
 /// The curve `pts` (sorted by x) at a layer's `opacity`: its points fade toward the identity. A curve that stops short
 /// of a corner holds flat beyond its end, and that part fades too, so it is no longer flat: it gets a point of its own
 /// at the corner. A point close to the end on either side keeps the bend there from reaching into the rest of the curve.
+/// The curve drawn through faded points is not the faded curve (beside a steep part it can be far from it), so points are
+/// added where the two would differ by more than half an 8-bit step.
 fn faded(pts: &[(f64, f64)], opacity: f64) -> Vec<(f64, f64)> {
     let mut xs: Vec<f64> = pts.iter().map(|p| p.0).collect();
     if let (true, [first, second, ..], [.., before, last]) = (opacity < 1.0, pts, pts) {
@@ -198,7 +200,24 @@ fn faded(pts: &[(f64, f64)], opacity: f64) -> Vec<(f64, f64)> {
         xs.sort_by(f64::total_cmp);
     }
     let curve = lightcraft_color::spline::MonotoneCurve::new(pts);
-    xs.into_iter().map(|x| (x, x + (curve.eval(x) - x) * opacity)).collect()
+    let fade = |x: f64| (x, x + (curve.eval(x) - x) * opacity);
+    // (each round halves the intervals that need it; the narrowest it can get to is still far wider than the distance at
+    // which a curve takes two points for one)
+    for _ in 0..12 {
+        let drawn = lightcraft_color::spline::MonotoneCurve::new(&xs.iter().map(|x| fade(*x)).collect::<Vec<_>>());
+        let off = |x: f64| (drawn.eval(x) - fade(x).1).abs() > 0.5 / 255.0;
+        let more: Vec<f64> = xs
+            .windows(2)
+            .filter(|w| w[1] - w[0] > 1e-6 && [0.25, 0.5, 0.75].iter().any(|t| off(w[0] + (w[1] - w[0]) * t)))
+            .map(|w| f64::midpoint(w[0], w[1]))
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        xs.extend(more);
+        xs.sort_by(f64::total_cmp);
+    }
+    xs.into_iter().map(fade).collect()
 }
 
 /// `MIPLSmartContrastEffect` → `SmartContrast`.
@@ -527,10 +546,17 @@ mod tests {
             let held: Vec<_> = held.iter().map(|p| (p["x"].as_f64().unwrap(), p["y"].as_f64().unwrap())).collect();
             lightcraft_color::spline::MonotoneCurve::new(&held)
         };
-        // ends moved in from the corners, on one side or both, and a curve from corner to corner
-        for pts in [&[(0.2, 0.2), (0.8, 0.8)][..], &[(0.1, 0.0), (0.5, 0.6), (0.9, 1.0)], &[(0.0, 0.1), (0.7, 0.9)], &[(0.0, 0.1), (1.0, 0.9)]] {
+        // ends moved in from the corners, on one side or both, and a curve from corner to corner; then steep ones
+        for pts in [
+            &[(0.2, 0.2), (0.8, 0.8)][..],
+            &[(0.1, 0.0), (0.5, 0.6), (0.9, 1.0)],
+            &[(0.0, 0.1), (0.7, 0.9)],
+            &[(0.0, 0.1), (1.0, 0.9)],
+            &[(0.4, 0.1), (0.41, 0.9)],
+            &[(0.0, 0.0), (0.3, 0.1), (0.35, 0.9), (1.0, 1.0)],
+        ] {
             let (full, half) = (curve(pts, 1.0), curve(pts, 0.5));
-            for x in (0..=100).map(|i| f64::from(i) / 100.0) {
+            for x in (0..=2000).map(|i| f64::from(i) / 2000.0) {
                 let (want, got) = ((x + full.eval(x)) / 2.0, half.eval(x));
                 assert!((want - got).abs() < 0.005, "{pts:?} at {x}: {got}, not halfway to the full curve ({want})");
             }
