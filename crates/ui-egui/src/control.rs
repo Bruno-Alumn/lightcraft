@@ -496,7 +496,8 @@ fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState, asked_for: &Value) ->
 }
 
 /// Engine commands that look at every photo's file or the other drives, or wait for the GPU device (`app.gpu`), run on
-/// a worker thread and are answered when done, not by holding this thread: `None` when `id` is not one of them (or is asked in a way that runs inline).
+/// a worker thread and are answered when done, not by holding this thread: `None` when `id` is not one of them (or is asked in a way that runs
+/// inline). An import is refused while a folder is being synchronized, as in the app.
 fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Value, req: &ControlRequest) -> Option<Outcome> {
     if id == "library.missing" {
         // looks at every photo's file: on a worker thread, answered when it is done
@@ -550,6 +551,11 @@ fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Va
         let started = crate::find_similar::ask(app, params, req.reply.clone());
         ctx.request_repaint();
         return Some(started);
+    }
+    if matches!(id, "library.import" | "library.autoImportScan")
+        && let Err(e) = crate::dialogs::import::busy_synchronizing(app)
+    {
+        return Some(err(format!("{id}: {e}")));
     }
     if let Some(id) = ["folder.scanChanges", "folder.synchronize"].into_iter().find(|c| *c == id) {
         // walks the folder and reads the files the library doesn't know: on a worker thread, answered when it is done

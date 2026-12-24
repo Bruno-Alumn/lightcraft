@@ -447,6 +447,21 @@ fn a_synchronize_and_an_import_never_run_at_once() {
 }
 
 #[test]
+fn an_agents_import_is_refused_while_a_folder_is_synchronized() {
+    let dir = Scratch::new("agent-exclusive");
+    let mut h = changed_folder(&dir);
+    let run = crate::sync::stall_run(&mut h.app, "trip");
+    let import = json!({"command": "library.import", "params": {"paths": [dir.path("trip/c.png")]}});
+    let r = h.request("engine.execute", import.clone(), T);
+    assert!(r["ok"] == false && r["error"].to_string().contains("being synchronized"), "{r}");
+    assert_eq!(in_library(&h), vec!["a.png", "b.png"]);
+    drop(run);
+    h.app.sync_run = None;
+    let r = h.request("engine.execute", import, T);
+    assert_eq!(r["ok"], true, "{r}");
+}
+
+#[test]
 fn a_synchronize_shows_a_row_and_its_cross_stops_it() {
     let dir = Scratch::new("row");
     let mut h = changed_folder(&dir);
@@ -572,9 +587,13 @@ fn an_agents_synchronize_acts_on_its_scan() {
     let r = ask(&mut h, "folder.scanChanges");
     assert_eq!(r["ok"], true, "{r}");
     write_png(&dir.path("trip/d.png"), 4);
+    // (a hidden overlay of a mask that is gone, as one a sidecar replaces)
+    let a = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+    h.app.ui.mask_overlay_hidden.push((a, 99));
     let r = ask(&mut h, "folder.synchronize");
     assert_eq!(r["result"]["imported"], 1, "{r}");
     assert_eq!(in_library(&h), vec!["a.png", "b.png", "c.png"], "d came after the scan");
+    assert!(h.app.ui.mask_overlay_hidden.is_empty(), "the next mask with its number starts shown");
 }
 
 /// The window goes on while an agent's synchronize scans: a photo rated meanwhile doesn't make it fail, the folder is

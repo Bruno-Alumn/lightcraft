@@ -887,6 +887,9 @@ impl SyncJob {
             None
         };
         let now = import.as_ref().map_or_else(|| (s.clock)(), |(j, _)| j.now().to_string());
+        // (a photo that came in since it was asked for is not among those of `asked_with`: whether it was edited since
+        // can't be told, so its sidecar is not taken)
+        let asked_now = asked_with.is_none();
         let mut asked_with = asked_with.unwrap_or_default();
         let sidecars = if choice.read_metadata {
             let namings = s.sidecar_lookups(&metadata.iter().map(|m| PhotoId(m.id)).collect::<Vec<_>>());
@@ -895,7 +898,9 @@ impl SyncJob {
                 .zip(namings)
                 .filter_map(|(m, naming)| {
                     let p = s.catalog.photo(PhotoId(m.id))?;
-                    asked_with.0.entry(p.id).or_insert_with(|| (Arc::clone(p), region_edits(s, p.id)));
+                    if asked_now {
+                        asked_with.0.insert(p.id, (Arc::clone(p), region_edits(s, p.id)));
+                    }
                     Some((p.id, m.path, naming, crate::crs::Target::for_photo(p)))
                 })
                 .collect()
@@ -1021,13 +1026,13 @@ fn region_edits(s: &Session, id: PhotoId) -> u64 {
     s.detector_region_edits.get(&id).copied().unwrap_or(0)
 }
 
-/// Whether photo `id` was edited since the synchronize was asked for: its sidecar would replace an edit it knows nothing
-/// of, so it is not taken, and `failed` says so.
+/// Whether photo `id` was edited, or came in, since the synchronize was asked for: its sidecar would replace an edit it
+/// knows nothing of, so it is not taken, and `failed` says so.
 fn edited_since(s: &Session, id: PhotoId, path: &str, asked: &PhotosAsked, failed: &mut Vec<(String, String)>) -> bool {
     let then = asked.0.get(&id).zip(s.catalog.photo(id));
-    let edited = then.is_some_and(|((then, regions), now)| *regions != region_edits(s, id) || !same_for_sync(then, now));
+    let edited = then.is_none_or(|((then, regions), now)| *regions != region_edits(s, id) || !same_for_sync(then, now));
     if edited {
-        failed.push((path.to_string(), "the photo was edited while the folder was synchronized: its sidecar was not read".into()));
+        failed.push((path.to_string(), "the photo was added or edited while the folder was synchronized: its sidecar was not read".into()));
     }
     edited
 }

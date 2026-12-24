@@ -683,6 +683,9 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
         not_saved.push(e.to_string());
     }
     let r = report.unwrap_or_default();
+    if !app.ui.mask_overlay_hidden.is_empty() {
+        crate::panels::masking::forget_missing_overlays(app);
+    }
     for (path, e) in &r.failed {
         log::warn!("synchronize {name}: {path}: {e}");
     }

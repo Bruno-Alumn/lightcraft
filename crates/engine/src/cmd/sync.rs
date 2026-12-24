@@ -78,7 +78,11 @@ pub fn plan(s: &mut Session, p: &Value) -> Result<(Changes, SyncChoice)> {
     };
     let scanned = bool_or(p, "scanned", false);
     let requested = mode(p, C)?.or_else(|| (!scanned).then_some(SyncMode::Full));
-    let changes = match s.take_folder_changes(&path).filter(|c| requested.is_none_or(|m| m == c.mode)) {
+    // (a scan this can't act on stays for the call that can)
+    let folder = lightcraft_catalog::query::folder_key;
+    let usable = |c: &FolderChanges| requested.is_none_or(|m| m == c.mode) && folder(&c.path) == folder(&path);
+    let known = if s.folder_changes.as_ref().is_some_and(usable) { s.take_folder_changes(&path) } else { None };
+    let changes = match known {
         Some(c) => Changes::Known(c),
         // the person agreed to what a scan showed: never act on something else
         None if scanned => return Err(bad(C, format!("{path} or the scan mode changed since it was scanned: scan again"))),

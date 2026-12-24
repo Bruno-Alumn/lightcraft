@@ -1061,6 +1061,33 @@ fn a_photo_edited_while_its_folder_is_synchronized_keeps_the_edit() {
     assert_eq!((r.read, r.failed.len()), (0, 1), "and the report says so: {r:?}");
 }
 
+/// A photo that came in while the synchronize scanned was not there to compare with when it was asked for.
+#[test]
+fn the_sidecar_of_a_photo_added_since_a_synchronize_was_asked_for_is_not_read() {
+    let dir = Scratch::new("added-mid");
+    let mut s = library(&dir);
+    write_sidecar(&dir.path("trip/a.png"), 5, Duration::ZERO);
+    let changes = crate::sync::scan(&mut s, &dir.path("trip"), false).unwrap().asked_with(Default::default());
+    let choice = crate::sync::SyncChoice { read_metadata: true, ..Default::default() };
+    let before = holdings(&s);
+    let r = crate::sync::synchronize(&mut s, changes, choice).unwrap();
+    assert_eq!((r.read, r.failed.len()), (0, 1), "{r:?}");
+    assert_eq!(holdings(&s), before);
+}
+
+/// A scan someone was shown is not lost to a synchronize that can't act on it.
+#[test]
+fn a_synchronize_that_scans_for_itself_leaves_the_reviewed_scan() {
+    let dir = Scratch::new("reviewed-kept");
+    let mut s = library(&dir);
+    let path = dir.path("trip");
+    s.execute("folder.scanChanges", &json!({"path": path, "mode": "fast"})).unwrap();
+    let full = crate::cmd::sync::plan(&mut s, &json!({"path": path})).unwrap();
+    assert!(matches!(full.0, crate::cmd::sync::Changes::Scan(..)));
+    let reviewed = crate::cmd::sync::plan(&mut s, &json!({"path": path, "scanned": true})).unwrap();
+    assert!(matches!(reviewed.0, crate::cmd::sync::Changes::Known(_)));
+}
+
 /// The boxes face detection made are edits too once the user changed them.
 #[test]
 fn a_detected_box_removed_while_its_folder_is_synchronized_stays_removed() {
