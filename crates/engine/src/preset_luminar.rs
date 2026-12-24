@@ -193,11 +193,20 @@ fn faded(pts: &[(f64, f64)], opacity: f64) -> Vec<(f64, f64)> {
     let mut xs: Vec<f64> = pts.iter().map(|p| p.0).collect();
     if let (true, [first, second, ..], [.., before, last]) = (opacity < 1.0, pts, pts) {
         let near = |room: f64| (room / 2.0).min(2.0 * GAP);
+        let mut beside = Vec::new();
         if first.0 > 0.0 {
-            xs.extend([0.0, first.0 - near(first.0), first.0 + near(second.0 - first.0)]);
+            xs.push(0.0);
+            beside.extend([first.0 - near(first.0), first.0 + near(second.0 - first.0)]);
         }
         if last.0 < 1.0 {
-            xs.extend([last.0 - near(last.0 - before.0), last.0 + near(1.0 - last.0), 1.0]);
+            xs.push(1.0);
+            beside.extend([last.0 - near(last.0 - before.0), last.0 + near(1.0 - last.0)]);
+        }
+        // (where there is no room for one, the curve does without)
+        for x in beside {
+            if xs.iter().all(|other| (x - other).abs() > GAP - 1e-9) {
+                xs.push(x);
+            }
         }
         xs.sort_by(f64::total_cmp);
     }
@@ -556,6 +565,9 @@ mod tests {
             (&[(0.0, 0.1), (1.0, 0.9)], 0.005),
             (&[(0.4, 0.1), (0.45, 0.9)], 0.025),
             (&[(0.0, 0.0), (0.3, 0.1), (0.35, 0.9), (1.0, 1.0)], 0.025),
+            // little room beside an end, or between the two ends
+            (&[(0.015, 0.2), (0.8, 0.8)], 0.005),
+            (&[(0.2, 0.2), (0.245, 0.8)], 0.04),
         ] {
             let full = drawn(&curve(pts, 1.0));
             for amount in [0.5, 0.9] {
