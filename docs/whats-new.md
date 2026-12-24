@@ -36,8 +36,10 @@
 - `app.export` for several photos in the running app, without `background: true`, stopped at the first photo it
   couldn't export (a missing original, for one) and didn't say which files it had written. When a photo fails while
   the photos are exported, the rest is now exported too, and the answer is a success that lists the failed photo with
-  its error, as with the **Export** dialog and headless exports. It is an error when every photo failed, or when the
-  export can't start at all (issue #6736).
+  its error, as with the desktop app's **Export** dialog and headless exports. It is an error when every photo failed,
+  or when the export can't start at all (issue #6736).
+- In the web app every export of several photos stopped at the first failure, the **Export** dialog's too. They now go
+  on as well.
 - With **Overwrite**, an exported image whose XMP sidecar couldn't be written is no longer replaced by the next photo
   of the same name in that export; that one gets a number.
 
