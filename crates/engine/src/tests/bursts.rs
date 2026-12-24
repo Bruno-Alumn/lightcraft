@@ -330,6 +330,12 @@ fn a_virtual_copy_between_look_alikes_does_not_part_them() {
     let r = s.execute("photo.analyze", &json!({"ids": [alike.0, ids[1].0, ids[2].0, copy.0]})).unwrap();
     assert_eq!(r["groups"], 1, "{r}");
     assert!(an(&s, alike).group.is_some() && an(&s, alike).group == an(&s, ids[1]).group, "{r}");
+    // or with it, the photo itself being from another time: they are one burst through the copy
+    s.commit("t", Op::SetCaptured { id: ids[0], captured: Some("2026-05-01T08:00:00".into()) }).unwrap();
+    let r = s.execute("photo.analyze", &json!({"ids": [ids[0].0, alike.0, ids[1].0, ids[2].0, copy.0]})).unwrap();
+    assert_eq!(r["groups"], 1, "{r}");
+    let group = an(&s, ids[1]).group;
+    assert!(group.is_some() && [ids[0], alike].iter().all(|id| an(&s, *id).group == group), "{r}");
     for dir in [dir, other] {
         let _ = std::fs::remove_dir_all(&dir);
     }
