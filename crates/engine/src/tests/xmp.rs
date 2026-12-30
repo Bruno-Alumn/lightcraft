@@ -196,6 +196,42 @@ fn mask_curves_outlive_a_save_by_a_version_without_them() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// A version without Whole Photo reads the photo's settings from a sidecar with such a mask, and the mask is Whole Photo
+/// again here after that version saved the file.
+#[test]
+fn a_whole_photo_mask_leaves_a_sidecar_readable_by_older_versions() {
+    let src = temp_dir("whole-photo-older");
+    let xmp = src.join("dune.xmp");
+    write_png(&src.join("dune.png"), 1);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.join("dune.png").to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.8})).unwrap();
+    s.execute("mask.add", &json!({"kind": "wholePhoto"})).unwrap();
+    s.execute("mask.addComponent", &json!({"kind": "radial", "op": "subtract"})).unwrap();
+    let mask = s.develop_of(id).unwrap().masks[0].id;
+    s.execute("develop.curve", &json!({"channel": "blue", "points": [[0.0, 0.1], [0.5, 0.6], [1.0, 1.0]], "mask": mask})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
+    let edited = s.develop_of(id).unwrap();
+    let ours = std::fs::read_to_string(&xmp).unwrap();
+
+    // (it knows every shape but this one)
+    let settings = lightcraft_meta::parse_xmp(&ours).unwrap().lc_settings.unwrap();
+    assert!(!settings.contains("wholePhoto"), "{settings}");
+    assert!(settings.contains("0.8"), "{settings}");
+
+    // its save of a rating, read here; and one after it turned the photo, which turns its gradients
+    for angle in [0.0, 90.0] {
+        let older = saved_by_a_version_without_mask_curves(&ours, 3, |v| v["masks"][0]["components"][0]["shape"]["angle"] = json!(angle));
+        std::fs::write(&xmp, &older).unwrap();
+        let read = s.execute("photo.readMetadataFromFile", &json!({})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().rating, 3, "{read}");
+        assert_eq!(s.develop_of(id).unwrap(), edited, "{read}");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 #[test]
 fn auto_write_and_naming_preference() {
     let src = temp_dir("auto");

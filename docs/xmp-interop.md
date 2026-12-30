@@ -117,11 +117,11 @@ of the shapes (its only gradient was moved there, or it is a new mask), it gets 
 "Mask Curve" as not imported. A mask replaced there by one with the same id and the same shape (Sky for Sky) does get
 the curve. The older version itself still shows and exports the photo without the curves.
 
-A mask shape a version doesn't know is worse than a field it doesn't know, and no second copy covers it. A sidecar with
-a Whole Photo mask (catalog format 41) has an `lc:settings` that versions before that format can't read at all: they
-take none of LightCraft's develop settings from it (they read another application's `crs:` settings if the file has
-any), and their next save of the sidecar replaces `lc:settings` with their own settings. Keep a copy of the file before
-saving that photo's metadata from such a version.
+A mask shape a version doesn't know is worse than a field it doesn't know: that version can read none of `lc:settings`,
+and its next save replaces all of it. A Whole Photo mask is therefore written to `lc:settings` as a radial gradient far
+larger than the photo (centre 0.5, 0.5 and radii of 64 long edges), which every version reads and which covers the same
+area. This version reads that gradient as Whole Photo again, also after an older one saved the file. In the older version
+the mask is called a Radial Gradient; the photo looks the same.
 
 ## Saving into an existing sidecar
 
