@@ -1,4 +1,4 @@
-//! Whole Photo masks in a sidecar, for LightCraft versions without them (catalog format 40 and older).
+//! Whole Photo masks in a sidecar, for LightCraft versions without them (catalog format 41 and older).
 //!
 //! Such a version can't read an `lc:settings` with a mask shape it doesn't know: it takes none of the photo's develop
 //! settings from the file, and its next save replaces them all. So `lc:settings` names a shape every version reads and
