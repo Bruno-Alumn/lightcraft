@@ -663,6 +663,92 @@ pub struct Interaction {
     /// When a preview last failed to read the photo for `requested_wb`: the pending Auto is tried again only after
     /// [`presets::AUTO_WB_RETRY`], not on every step.
     pub auto_failed_at: Option<web_time::Instant>,
+    /// Mask IDs added or deleted during this interaction, or replaced by another one under the same ID (a settings
+    /// merge that gives a mask other components, or a step that changes its components in a way
+    /// [`track_component_slots`] cannot follow), so cancelling it may restore a different range under the same ID (see #7165).
+    pub replaced_masks: Vec<u32>,
+    /// For each mask whose components were added, duplicated or removed during this interaction, where each of its
+    /// components now is at the start of the interaction (`None`: one that was added since). A mask that is not listed
+    /// has the components it started with, in their places. Cleared with [`Self::replaced_masks`], both when a committed
+    /// edit, an undo or a redo of the photo gives the interaction other settings to come back to ([`Self::superseded`]).
+    pub component_slots: Vec<(u32, Vec<Option<usize>>)>,
+}
+
+impl Interaction {
+    /// Mask `id` is no longer the one the interaction started with.
+    fn mark_replaced(&mut self, id: u32) {
+        if !self.replaced_masks.contains(&id) {
+            self.replaced_masks.push(id);
+        }
+        self.component_slots.retain(|(m, _)| *m != id);
+    }
+
+    /// The edit that took the masks from `before` to `after`: masks that were added or deleted are replaced, and the
+    /// components of those that gained or lost one are followed.
+    /// `placed`: the mask and the place of the component that a command inserted (a copy) or removed, which tells it among
+    /// components that are the same.
+    fn follow_mask_edit(&mut self, before: &[lightcraft_develop::Mask], after: &[lightcraft_develop::Mask], placed: Option<(u32, usize)>) {
+        for m in before {
+            let Some(n) = after.iter().find(|n| n.id == m.id) else {
+                self.mark_replaced(m.id);
+                continue;
+            };
+            if n.components.len() == m.components.len() || self.replaced_masks.contains(&m.id) {
+                continue;
+            }
+            let at = self.component_slots.iter().position(|(id, _)| *id == m.id);
+            let slots = at.map_or_else(|| (0..m.components.len()).map(Some).collect(), |k| self.component_slots[k].1.clone());
+            let placed = placed.filter(|(mask, _)| *mask == m.id).map(|(_, at)| at);
+            match track_component_slots(&m.components, &n.components, &slots, placed) {
+                Some(slots) => match at {
+                    Some(k) => self.component_slots[k].1 = slots,
+                    None => self.component_slots.push((m.id, slots)),
+                },
+                None => self.mark_replaced(m.id),
+            }
+        }
+        for n in after {
+            if !before.iter().any(|m| m.id == n.id) {
+                self.mark_replaced(n.id);
+            }
+        }
+    }
+
+    /// A settings merge that named `masks` put `after` in place of the masks `before`: the ones it gave other components
+    /// are replaced, also when they have as many as before.
+    fn follow_mask_merge(&mut self, before: &[lightcraft_develop::Mask], after: &[lightcraft_develop::Mask]) {
+        for m in before {
+            if after.iter().any(|n| n.id == m.id && n.components != m.components) {
+                self.mark_replaced(m.id);
+            }
+        }
+    }
+}
+
+/// Where the components `after` of a mask are at the start of the interaction, given where `before` were (`slots`, one
+/// for each): one component added (also a copy of one) or removed leaves the others where they were. `None`: the step
+/// did something else (two came or went, or the others changed or moved), which cannot be followed. `placed`: where the
+/// command put the one that came or took the one that went, when it says (among components that are the same, the first
+/// that fits would be the last of them); it is used when it fits what the step did.
+fn track_component_slots<T: PartialEq>(before: &[T], after: &[T], slots: &[Option<usize>], placed: Option<usize>) -> Option<Vec<Option<usize>>> {
+    if slots.len() != before.len() {
+        return None;
+    }
+    let mut out = slots.to_vec();
+    if after.len() == before.len() + 1 {
+        let fits = |at: &usize| *at <= before.len() && before[..*at] == after[..*at] && before[*at..] == after[*at + 1..];
+        let first = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+        let at = placed.filter(fits).or(Some(first).filter(fits))?;
+        out.insert(at, None);
+    } else if before.len() == after.len() + 1 {
+        let fits = |at: &usize| *at < before.len() && after[..*at] == before[..*at] && after[*at..] == before[*at + 1..];
+        let first = after.iter().zip(before).take_while(|(a, b)| a == b).count();
+        let at = placed.filter(fits).or(Some(first).filter(fits))?;
+        out.remove(at);
+    } else {
+        return None;
+    }
+    Some(out)
 }
 
 impl Interaction {
@@ -678,6 +764,9 @@ impl Interaction {
     fn rebase(&mut self, settings: Arc<DevelopSettings>, edited: Option<String>, from_history: bool) {
         self.masks_changed = !from_history && (self.masks_changed || self.base().masks != settings.masks);
         self.superseded = Some((settings, edited));
+        // (these settings are what a cancel now comes back to: the masks shown are its masks, each in its place)
+        self.replaced_masks.clear();
+        self.component_slots.clear();
     }
 }
 
@@ -836,6 +925,9 @@ pub struct Session {
     /// Set by `cmd::develop::edit_naming_wb` and `develop.merge` right before `set_develop`: the edit names its white
     /// balance, so an interaction preview records it as requested even when it equals the one shown.
     names_wb: bool,
+    /// Set by `mask.component` right before `set_develop` (and cleared after it): the mask and the place of the component
+    /// that the edit inserted or removed, which an interaction cannot tell from its neighbours when they are the same.
+    pub(crate) component_edit: Option<(u32, usize)>,
     pub catalog: Catalog,
     pub source: LibrarySource,
     pub filter: Filter,
@@ -907,6 +999,12 @@ pub struct Session {
     pub interaction: Option<Interaction>,
     /// The number the last begun interaction was given ([`Interaction::serial`]).
     interaction_serial: u64,
+    /// Mask IDs whose slots were replaced during the last cancelled interaction (#7165).
+    pub last_cancel_replaced_masks: Vec<u32>,
+    /// [`Interaction::component_slots`] of the last cancelled interaction.
+    last_cancel_component_slots: Vec<(u32, Vec<Option<usize>>)>,
+    /// The photo of the last cancelled interaction (`None`: there was none).
+    last_cancel_photo: Option<PhotoId>,
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
@@ -972,7 +1070,8 @@ pub struct Session {
     /// Copied develop settings (partial JSON) for Paste.
     pub clipboard: Option<Value>,
     /// The photo the clipboard was copied from (an Upright correction moves only between entries of
-    /// the same file: [`crate::upright_transfer`]).
+    /// the same file: [`crate::upright_transfer`]). It follows that file when a step moves, renames
+    /// or converts it ([`Session::follow_copied_file`]).
     pub clipboard_source: Option<crate::upright_transfer::UprightSource>,
     /// The folder on disk the [`LibrarySource::Folder`] view browses.
     pub browse: Option<Browse>,
@@ -1150,6 +1249,10 @@ pub struct Session {
     /// where cleanup can check the live catalog before removing a prepared copy.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) retired_immich: Vec<cmd::immich::RetiredImmich>,
+    /// What dropped imports wrote, until it is removed. A worker reads the files; the removals happen on the session's
+    /// thread, against the live catalog.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) import_leftovers: import::leftovers::ImportLeftovers,
     #[cfg(not(target_arch = "wasm32"))]
     smart_whites: cmd::previews::SmartWhites,
     /// Preparing photos in the background: settings (app-wide and this library's) and the build
@@ -1250,6 +1353,7 @@ impl Session {
             kept_own_profile: Default::default(),
             decoded_orientations: Default::default(),
             names_wb: false,
+            component_edit: None,
             catalog: Catalog::new(),
             source: LibrarySource::All,
             filter: Filter::default(),
@@ -1286,6 +1390,9 @@ impl Session {
             trash_retry_survey: None,
             interaction: None,
             interaction_serial: 0,
+            last_cancel_replaced_masks: Vec::new(),
+            last_cancel_component_slots: Vec::new(),
+            last_cancel_photo: None,
             skip_auto_write: false,
             not_saved_in_result: false,
             boundary_to_save: false,
@@ -1386,6 +1493,8 @@ impl Session {
             immich_import: None,
             #[cfg(not(target_arch = "wasm32"))]
             retired_immich: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            import_leftovers: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             smart_whites: Default::default(),
             prep: Default::default(),
@@ -1771,6 +1880,8 @@ impl Session {
             self.end_interaction()?;
         }
         let fwd = op.clone();
+        // (a relink can point at another picture: what was copied stays the old file's)
+        let copied = (label != cmd::missing::RELINK_LABEL).then(|| self.copied_file_moved_by(&op)).flatten();
         let (inv, failure) = match self.apply_through(op, Catalog::apply_new, invalidate_reads, preserve_faces.as_deref()) {
             Ok(inv) => (inv, None),
             Err(EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining })) => {
@@ -1779,6 +1890,7 @@ impl Session {
             }
             Err(e) => return Err(e),
         };
+        self.follow_copied_file(copied);
         let adopted = self.displaced_masks(if failure.is_some() { &inv } else { &fwd });
         self.follow_edit_in_interaction(if failure.is_some() { &inv } else { &fwd });
         let album_selection = if failure.is_none() { self.follow_album_change(album_order, None) } else { None };
@@ -1815,6 +1927,22 @@ impl Session {
             && let Some(photo) = self.catalog.photo(interaction.photo)
         {
             interaction.rebase(photo.develop.clone(), photo.edited.clone(), from_history);
+        }
+    }
+
+    /// The photo `op` moves with the file the copied settings came from
+    /// ([`upright_transfer::UprightSource::moved_by`]). Ask before applying `op`.
+    pub(crate) fn copied_file_moved_by(&self, op: &Op) -> Option<PhotoId> {
+        self.clipboard_source.as_ref().filter(|from| from.taken_in(&self.library_identity))?.moved_by(&self.catalog, op)
+    }
+
+    /// Keep the copied settings' source at its file, once the step that moves `photo`
+    /// ([`Session::copied_file_moved_by`]) was applied, whole, in part or not at all.
+    pub(crate) fn follow_copied_file(&mut self, photo: Option<PhotoId>) {
+        if let Some(p) = photo.and_then(|id| self.catalog.photo(id))
+            && let Some(from) = self.clipboard_source.as_mut()
+        {
+            from.follow(p);
         }
     }
 
@@ -2675,6 +2803,14 @@ impl Session {
             leave_sidecars: e.leave_sidecars,
             masks_in_place,
         });
+        // a folder made again (redo of New Folder): its record is written before this returns, as for
+        // the command, so a stop right after leaves no folder without its row. A failure stays queued
+        // for the next save, which reports it.
+        if let Some(f) = e.folder.as_ref().filter(|f| f.on_disk && f.from.is_empty())
+            && let Err(err) = self.persist_and_flush()
+        {
+            log::warn!("library: the folder {} was made again, but its record is not on disk yet: {err}", f.to);
+        }
         Ok(noted(undo_label_text(&e.label).to_string(), note))
     }
 
@@ -2750,6 +2886,14 @@ impl Session {
     /// library follows them (a logged change outside the undo history), so none goes missing; the
     /// folder is only moved back when no file was left behind at its new path.
     fn apply_with_files(&mut self, entry: &mut UndoEntry, fs: &dyn rename::MoveFs) -> Result<Op> {
+        let copied = (entry.label != cmd::missing::RELINK_LABEL).then(|| self.copied_file_moved_by(&entry.op)).flatten();
+        let result = self.apply_step_with_files(entry, fs);
+        // (also after a failure: the library follows the files that could not be moved back)
+        self.follow_copied_file(copied);
+        result
+    }
+
+    fn apply_step_with_files(&mut self, entry: &mut UndoEntry, fs: &dyn rename::MoveFs) -> Result<Op> {
         let verified = self.conversion_history(entry)?;
         // The entry is detached from self.undo/self.redo: include it before any global
         // repair can retire, then retry revalidates it before moving its own packets.
@@ -2906,6 +3050,31 @@ impl Session {
         lightcraft_pipeline::masks::past_limit(&p.develop.masks, max).map(|m| m.id).collect()
     }
 
+    /// Where component `component` of mask `mask` of photo `photo` is in the photo that the last cancelled interaction
+    /// brought back (`None`: it was added during the interaction, or its mask was replaced, so what comes back there is
+    /// another). Another photo than the interaction's was not touched: its components stay where they are.
+    pub fn cancelled_component_slot(&self, photo: PhotoId, mask: u32, component: usize) -> Option<usize> {
+        if self.last_cancel_photo != Some(photo) {
+            return Some(component);
+        }
+        if self.last_cancel_replaced_masks.contains(&mask) {
+            return None;
+        }
+        match self.last_cancel_component_slots.iter().find(|(m, _)| *m == mask) {
+            Some((_, slots)) => slots.get(component).copied().flatten(),
+            None => Some(component),
+        }
+    }
+
+    /// A settings merge that named `masks` has put `after` in place of the masks `before` of photo `id`: when an
+    /// interaction is previewing that photo, the masks it gave other components are replaced (also when they have as many
+    /// as before), so cancelling it does not bring back the same ones.
+    pub(crate) fn note_masks_merged(&mut self, id: PhotoId, before: &[lightcraft_develop::Mask], after: &[lightcraft_develop::Mask]) {
+        if let Some(i) = self.interaction.as_mut().filter(|i| i.photo == id) {
+            i.follow_mask_merge(before, after);
+        }
+    }
+
     /// Change a photo's develop settings. During an interaction the change is previewed without an
     /// undo step; otherwise it is committed with a history entry.
     pub fn set_develop(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
@@ -2968,6 +3137,7 @@ impl Session {
     fn set_develop_with(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str, auto_wb: AutoWb, control: Option<String>) -> Result<()> {
         // taken first, so no path leaves the marker for a later edit
         let names_wb = std::mem::take(&mut self.names_wb);
+        let component_edit = self.component_edit.take();
         // settings that bring their own white balance are a step of their own: after the drag's, not a preview in it
         // (the drag's end would work the Auto of its start out again over them)
         if auto_wb == AutoWb::Keep && self.interaction.as_ref().is_some_and(|i| i.photo == id) {
@@ -2983,6 +3153,9 @@ impl Session {
             // a preview shows the Auto white balance of the positive it draws (about 2 ms on a thumbnail, so on every step);
             // it is compared with the preview shown now, whose stored white balance is the one `settings` carries
             let shown_now = self.develop_of(id).unwrap_or_default();
+            if let Some(i) = &mut self.interaction {
+                i.follow_mask_edit(&shown_now.masks, &requested.masks, component_edit);
+            }
             // an edit that leaves the white balance shown as it is doesn't ask for another one, unless it names it
             if let Some(i) = &mut self.interaction
                 && (names_wb || requested.wb != shown_now.wb)
@@ -3584,6 +3757,8 @@ impl Session {
             deferred_sidecar: false,
             crop_edited: false,
             superseded: None,
+            replaced_masks: Vec::new(),
+            component_slots: Vec::new(),
             masks_in_place: true,
             masks_changed: false,
         });
@@ -3674,12 +3849,19 @@ impl Session {
         // A snapshot an edit was committed over is not the photo's: the previews drawn after that
         // edit are given up and the photo comes back to what it left (CodeRabbit #4750).
         if let Some(i) = self.interaction.take() {
+            self.last_cancel_replaced_masks = i.replaced_masks;
+            self.last_cancel_component_slots = i.component_slots;
+            self.last_cancel_photo = Some(i.photo);
             let (settings, edited) = match i.superseded {
                 Some((settings, edited)) => (settings, edited),
                 None => (i.original, i.original_edited),
             };
             self.apply_silent(Op::SetDevelop { id: i.photo, settings, label: i.label, edited })?;
             self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
+        } else {
+            self.last_cancel_replaced_masks.clear();
+            self.last_cancel_component_slots.clear();
+            self.last_cancel_photo = None;
         }
         Ok(())
     }
@@ -3874,7 +4056,7 @@ impl Session {
             // what the view shows now is what the next edit is followed from, and what it holds until it is
             // refreshed (taken before stacks are arranged, so a photo folded into a stack is held with it)
             self.base = (!whole || holds).then(|| (view, self.catalog.revision, visible.clone()));
-            if visible.is_empty() && self.source == LibrarySource::LibraryFolder && !self.folder_holds_photos() {
+            if visible.is_empty() && self.source == LibrarySource::LibraryFolder && !self.folder_is_listed() {
                 // the shown folder lost its last photo (deleted, moved, removed): everything, not
                 // an empty grid under the name of a folder that is gone from the sidebar
                 self.source = LibrarySource::All;
@@ -4045,11 +4227,13 @@ impl Session {
         whole
     }
 
-    /// Whether the library still holds a photo imported from the folder a `LibraryFolder` source
-    /// shows.
-    fn folder_holds_photos(&self) -> bool {
-        let f = Filter { library_folder: self.library_folder.clone(), ..Default::default() };
-        self.library_folder.is_some() && !self.catalog.query(&f, &Sort::default()).is_empty()
+    /// Whether the folder a `LibraryFolder` source shows is still in the folder list: the library
+    /// holds a photo imported from it, or it was made through LightCraft (and so stays listed
+    /// empty).
+    fn folder_is_listed(&self) -> bool {
+        let Some(folder) = self.library_folder.as_deref() else { return false };
+        let f = Filter { library_folder: Some(folder.to_string()), ..Default::default() };
+        self.catalog.holds_made_folder(folder) || !self.catalog.query(&f, &Sort::default()).is_empty()
     }
 
     /// Photos in the current source (folder, album, …) before the filter bar and search narrow
