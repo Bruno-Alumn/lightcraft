@@ -162,7 +162,9 @@ pub(super) const TYPICAL_COLOUR: Mat3 = Mat3([[1.938, -0.942, 0.004], [-0.236, 1
 /// the attempts are searched again for one that doesn't, without the clipped pixels. This looks at the result, not at the
 /// first search: clipped pixels alone can make a colour seem lost there, which the refit puts right. When no attempt is
 /// left, the partial look takes the [`TYPICAL_COLOUR`] unless the model has a measured one: the generic colour is much
-/// paler than any camera's.
+/// paler than any camera's. It falls back to all pixels when too few are unclipped: with its colour given, clipped ones
+/// only reach the tone and chroma curves. A model with a camera profile gets no partial look then, but its own profile's
+/// colour ([`with_profile_colour`]).
 pub(super) fn fit_look_with(
     sensor: &Rgb32f,
     reference: &Rgb32f,
@@ -172,6 +174,7 @@ pub(super) fn fit_look_with(
     measured: Option<Mat3>,
 ) -> Option<CameraLook> {
     let unclipped = without_clipped(sensor, clipped);
+    let has_profile = colour.is_some();
     let refused = std::cell::Cell::new(false);
     let first = |colour: Option<(Mat3, Option<HsvTable>)>| {
         let Some((look, attempt)) = search_ordered(sensor, reference, colour.clone(), TONE_FITS, context) else {
@@ -196,8 +199,16 @@ pub(super) fn fit_look_with(
         search_where(sensor, reference, colour, TONE_FITS, context, keeps).map(|(look, _)| look)
     };
     let partial = || {
-        let colour = measured.or_else(|| refused.get().then_some(TYPICAL_COLOUR));
-        fit_partial(unclipped.as_ref().unwrap_or(sensor), reference, context, colour)
+        let refused = refused.get();
+        if refused && has_profile {
+            return None;
+        }
+        let colour = measured.or_else(|| refused.then_some(TYPICAL_COLOUR));
+        let fit = |pixels: &Rgb32f| fit_partial(pixels, reference, context, colour);
+        match &unclipped {
+            Some(unclipped) => fit(unclipped).or_else(|| if refused { fit(sensor) } else { None }),
+            None => fit(sensor),
+        }
     };
     if context.policy == FitPolicy::InfraredPhoto && colour.is_some() {
         full(None).or_else(partial).or_else(|| full(colour))

@@ -3288,6 +3288,19 @@ fn clipped_fit_falls_back_to_all_pixels() {
     assert!(without_clipped(&sensor, &[true; 3]).is_none(), "a mask of another size is ignored");
 }
 
+/// The same with a look that isn't kept, as the larger clipped sky makes it lose a colour: the photo still gets the
+/// camera's tone curve, in a colour that keeps every hue.
+#[test]
+fn a_refused_look_of_a_mostly_clipped_photo_leaves_the_cameras_tone() {
+    let (sensor, reference, _) = clipped_sky_scene(4);
+    let keeps = |look: &CameraLook| super::pairs::FitPolicy::StandardPhoto.keeps_colours(&look.matrix);
+    assert!(!keeps(&fit_pairs(&sensor, &reference).unwrap()), "the look on all pixels is one to refuse");
+    let mut clipped = vec![true; sensor.data.len()];
+    clipped[..100].iter_mut().for_each(|c| *c = false);
+    let look = fit_look(&sensor, &reference, &clipped, None).expect("a look");
+    assert!(keeps(&look), "{:?}", look.matrix);
+}
+
 /// A frame whose upper quarter is a pale, unclipped sky: white in the camera's JPEG, with the sensor's channels
 /// near their ceiling and a tint the colour matrix leaves in, under colourful foliage.
 fn pale_sky_scene() -> (Rgb32f, Rgb32f, Vec<bool>) {
@@ -5241,6 +5254,9 @@ fn a_scene_without_red_does_not_turn_red_yellow() {
     let look = fit_look(&sensor, &reference, &[], None).expect("the photo still gets the camera's tone");
     assert!(against_green(&look) > 1.05, "{}", against_green(&look));
     assert!(shown(&look) > 1.05, "with its chroma and hue table: {}", shown(&look));
+    // a camera with a profile, which doesn't fit this photo, still gets that one's colour and no average camera's
+    let other = Mat3([[0.1, 0.1, 1.6], [1.6, 0.1, 0.1], [0.1, 1.6, 0.1]]);
+    assert!(fit_look(&sensor, &reference, &[], Some((other, None))).is_none(), "left to `with_profile_colour`");
 
     let (sensor, reference) = scene(true);
     let look = fit_look(&sensor, &reference, &[], None).expect("a look");
