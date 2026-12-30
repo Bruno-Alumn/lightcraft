@@ -331,6 +331,21 @@ fn a_raw_replaced_after_its_review_is_not_copied() {
     }
 }
 
+/// Given a card that was reviewed by its headers and not imported, when a raw on it changes and its folder is then looked
+/// at in Local, then every raw is there as it is now: only importing what was reviewed refuses the changed one.
+#[test]
+fn a_raw_changed_after_a_review_left_aside_is_shown_in_local() {
+    let (before, after) = ("2026-01-01T10:00:00\nfirst", "2026-01-01T10:00:09\nother");
+    let mut card = Card::new("review-left", &[("a.cr2", before), ("b.cr2", "2026-01-01T10:00:01\nsecond")]);
+    card.review();
+    assert_eq!(card.read(), Vec::<String>::new(), "the review read the headers only");
+    std::fs::write(card.dir.join("a.cr2"), after).unwrap();
+    let shown = card.s.execute("library.browse", &serde_json::json!({"path": card.dir.to_string_lossy()})).unwrap();
+    assert_eq!((&shown["new"], &shown["failed"]), (&2.into(), &0.into()), "{shown}");
+    let hashes: Vec<_> = card.s.catalog.photos().map(|p| p.content_hash.clone()).collect();
+    assert!(hashes.contains(&Some(hash_of(after))), "{hashes:?}");
+}
+
 /// Given files of the size of a library photo, when they are reviewed, then they are read in full and only the one with
 /// the photo's content is marked, also when a review before the photo was imported knew them by their headers.
 #[test]

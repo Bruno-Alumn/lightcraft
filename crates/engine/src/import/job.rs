@@ -1582,9 +1582,11 @@ impl ImportJob {
         let mut probed: Vec<Result<ProbeInfo, String>> =
             cached.into_iter().map(|c| c.map(Ok).unwrap_or_else(|| fresh.next().unwrap_or_else(|| Err("not probed".into())))).collect();
         crate::memory::release();
-        // no content hash was kept to refuse another raw that took the place of one the person looked at
+        // no content hash was kept to refuse another raw that took the place of one the person looked at (a folder looked
+        // at in Local shows what is there now, whatever a review left before)
         for (path, read) in todo.iter().zip(&mut probed) {
-            if let (Some(shown), Ok(now)) = (reviewed.get(path), &*read)
+            if !opts.local
+                && let (Some(shown), Ok(now)) = (reviewed.get(path), &*read)
                 && !is_as_reviewed(path, shown, now)
             {
                 *read = Err("this file changed since the import listed it, so it was not imported: scan again to see what it is now".into());
