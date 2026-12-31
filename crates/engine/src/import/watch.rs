@@ -98,6 +98,12 @@ impl Session {
         unfinished
     }
 
+    /// Forget what a review left aside knew of `paths` by their headers alone: the watched folder's import is not that
+    /// review's, so a file written again since is added as it is now, not refused.
+    pub(crate) fn forget_reviewed_headers(&mut self, paths: &[String]) {
+        super::files::drop_header_probes(paths, &mut self.import_probes, |_, _| false);
+    }
+
     pub(super) fn complete_watched_copies(&mut self, paths: Vec<String>) {
         for path in paths {
             self.watched_copies.placed.remove(&path);

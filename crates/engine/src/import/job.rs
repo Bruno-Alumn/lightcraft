@@ -6,6 +6,10 @@ use super::files::{
 use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
 use super::{HashMap, ListedFolders, MediaKind, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
+/// Why a raw that a review showed from its headers was not imported: it reads differently now. Among
+/// [`ImportReport::failed`] it says that the file can be read, and that a new scan offers it as it is.
+pub const CHANGED_SINCE_REVIEW: &str = "this file changed since the import listed it, so it was not imported: scan again to see what it is now";
+
 /// Import files/folders. See the module docs.
 pub fn import(s: &mut Session, paths: &[String], mode: ImportMode) -> crate::Result<ImportReport> {
     import_with(s, paths, &ImportOptions { mode, ..Default::default() })
@@ -1601,7 +1605,7 @@ impl ImportJob {
                 && let (Some(shown), Ok(now)) = (reviewed.get(path), &*read)
                 && !is_as_reviewed(path, shown, now)
             {
-                *read = Err("this file changed since the import listed it, so it was not imported: scan again to see what it is now".into());
+                *read = Err(CHANGED_SINCE_REVIEW.into());
             }
         }
         self.listed.list(&folders, &self.folder_done, cancel);

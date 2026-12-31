@@ -1875,6 +1875,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 if fresh.is_empty() {
                     return Ok(json!({"imported": [], "folder": folder}));
                 }
+                s.forget_reviewed_headers(&fresh);
                 let mode = if s.import_defaults.auto_copy { "copy" } else { "add" };
                 // a photo deleted from the library doesn't come back on its own because its file
                 // is still in the watched folder (a copy's source is not a known path)

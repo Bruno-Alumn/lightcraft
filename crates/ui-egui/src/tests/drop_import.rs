@@ -265,6 +265,30 @@ fn a_dropped_file_changed_since_a_review_that_was_left_is_imported() {
     assert!(h.step_until(SETTLE, |h| photos(h) == 1 && h.app.import.is_none()), "the file arrives");
 }
 
+/// A file that changed since the review is not one that can't be read: the end of the import counts each on its own, and
+/// says to scan again for the changed one.
+#[test]
+fn an_import_tells_a_changed_file_from_an_unreadable_one() {
+    let dir = Scratch::new("changed-unreadable");
+    let mut h = app(&dir);
+    let (changed, unreadable) = (dir.path("trip/a.png"), dir.path("trip/b.png"));
+    // what a review that read the headers only would have kept, of the file as it was then
+    let stale = lightcraft_engine::media::ProbeInfo {
+        format: "PNG".into(),
+        file_size: std::fs::metadata(&changed).unwrap().len(),
+        sparse_header: true,
+        file_modified_stamp: Some(Duration::from_secs(1)),
+        ..Default::default()
+    };
+    h.app.session.import_probes.insert(changed.clone(), stale);
+    std::fs::write(&unreadable, "not a photo").unwrap();
+    h.app.import = Some(crate::import::ImportTask::new(vec![changed, unreadable], json!({"mode": "add"}), 0, false));
+    assert!(h.step_until(SETTLE, |h| h.app.import.is_none()), "the import ends");
+    assert_eq!(photos(&h), 0);
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.as_str()).unwrap_or_default();
+    assert!(toast.contains("1 not readable") && toast.contains("1 changed since the review: scan again"), "{toast}");
+}
+
 #[test]
 fn a_drop_while_a_dialog_is_open_leaves_the_dialog_and_imports_nothing() {
     let dir = Scratch::new("dialog");

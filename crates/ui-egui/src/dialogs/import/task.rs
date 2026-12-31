@@ -49,7 +49,7 @@ pub struct ImportTask {
     pub(super) params: Value,
     /// What the review that started this import listed, for its job.
     listed: Option<lightcraft_engine::import::ListedFolders>,
-    /// Started on files no review listed ([`start_paths`]).
+    /// Started on files no review listed ([`start_paths`], [`ImportTask::auto`]).
     unreviewed: bool,
     pub imported: usize,
     /// Brought back from Recently Deleted (`onDeleted: restore`).
@@ -58,6 +58,8 @@ pub struct ImportTask {
     /// The library photos the skipped duplicates match (shown when nothing new was added).
     existing: Vec<u64>,
     pub failed: usize,
+    /// Those of `failed` that changed since the review: they can be read, and a new scan offers them.
+    changed: usize,
     /// Automatic copies the destination could not take (files still unfinished after their commit).
     /// A non-photo in the watched folder fails its probe but is skipped on purpose, so it is not counted.
     placement_failed: usize,
@@ -226,6 +228,7 @@ impl ImportTask {
     /// An Auto Import (see [`ImportTask::auto`]).
     pub fn auto(mut self) -> Self {
         self.auto = true;
+        self.unreviewed = true;
         self.undo_group = Some(NEXT_UNDO_GROUP.fetch_add(1, Ordering::Relaxed));
         self
     }
@@ -621,6 +624,7 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
             task.duplicates += len("duplicates");
             task.existing.extend(v["duplicates"].as_array().into_iter().flatten().filter_map(|d| d["existing"].as_u64()));
             task.failed += len("failed");
+            task.changed += changed_since_review(&v);
             if task.auto {
                 // only a copy still unfinished after the commit is a placement failure
                 for entry in v["failed"].as_array().into_iter().flatten() {
@@ -671,6 +675,12 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
             }
         }
     }
+}
+
+/// How many files of an import's report were refused because they changed since the review.
+fn changed_since_review(report: &Value) -> usize {
+    let failed = report["failed"].as_array().into_iter().flatten();
+    failed.filter(|entry| entry[1] == lightcraft_engine::import::CHANGED_SINCE_REVIEW).count()
 }
 
 /// Every XMP warning in the log with its photo (#3050): the toast counts photos without naming them
@@ -1086,15 +1096,27 @@ fn import_summary(app: &LightcraftApp, task: &ImportTask) -> String {
             msg.push_str(&crate::i18n::tr_format!(" ({} in Recently Deleted)", deleted));
         }
     }
-    if task.failed > 0 {
-        msg.push_str(&crate::i18n::tr_format!(" · {} not readable", task.failed));
-    }
+    msg.push_str(&failed_text(task));
     if task.cleanup_warning {
         msg.push_str(crate::i18n::tr(" · Duplicate cleanup was incomplete. See the log for details."));
     }
 
     msg.push_str(&kept_own_profile_text(task));
     msg
+}
+
+/// The files an import could not take, as the summary says it (empty when it took all): the ones that can't be read, and
+/// the ones that changed since the review, with what to do about them.
+fn failed_text(task: &ImportTask) -> String {
+    let mut text = String::new();
+    let unreadable = task.failed.saturating_sub(task.changed);
+    if unreadable > 0 {
+        text.push_str(&crate::i18n::tr_format!(" · {} not readable", unreadable));
+    }
+    if task.changed > 0 {
+        text.push_str(&crate::i18n::tr_format!(" · {} changed since the review: scan again to import", task.changed));
+    }
+    text
 }
 
 /// The photos that kept their own profile, as the summary says it (empty when none did): their preset's profile is

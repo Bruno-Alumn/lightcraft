@@ -356,6 +356,36 @@ fn a_raw_changed_after_a_review_left_aside_is_read_again() {
     }
 }
 
+/// Given a raw of a watched folder that was reviewed by its headers and not imported, when it is written again before the
+/// folder adds it where it is, then the scan that finds it complete adds it as it is now, once, whether that scan imports
+/// it or hands the import out (as to the app).
+#[test]
+fn a_watched_folder_adds_a_raw_changed_after_a_review_left_aside() {
+    let (before, now) = ("2026-01-01T10:00:00\nfirst", "2026-01-01T10:00:09\nother");
+    assert_eq!(before.len(), now.len(), "the watched folder goes by the size");
+    for start in [true, false] {
+        let mut card = Card::new(&format!("watched-{start}"), &[("a.cr2", before)]);
+        let folder = card.dir.to_string_lossy().to_string();
+        card.s.execute("library.autoImport", &serde_json::json!({"folder": folder})).unwrap();
+        card.review();
+        let scan = |s: &mut Session| {
+            let found = s.execute("library.autoImportScan", &serde_json::json!({"start": start})).unwrap();
+            let report = match found.get("import") {
+                Some(params) => s.execute("library.import", params).unwrap(),
+                None => found,
+            };
+            report["imported"].as_array().map(Vec::len)
+        };
+        assert_eq!(scan(&mut card.s), Some(0), "start {start}: it may still be written");
+        std::fs::write(card.dir.join("a.cr2"), now).unwrap();
+        let (listed, _) = crate::cmd::library::list_auto_import_folder(&folder).unwrap().remove(0);
+        assert!(card.s.import_probes.get(&listed).is_some_and(|p| p.sparse_header), "the review knew it by its headers");
+        assert_eq!([scan(&mut card.s), scan(&mut card.s)], [Some(1), Some(0)], "start {start}");
+        let hashes: Vec<_> = card.s.catalog.photos().map(|p| p.content_hash.clone()).collect();
+        assert_eq!(hashes, [Some(hash_of(now))], "start {start}");
+    }
+}
+
 /// Given files of the size of a library photo, when they are reviewed, then they are read in full and only the one with
 /// the photo's content is marked, also when a review before the photo was imported knew them by their headers.
 #[test]
