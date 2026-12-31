@@ -571,9 +571,10 @@
 ### A mask of the whole photo
 - Masking ▸ Whole Photo makes a mask that covers everything, in one click. Its adjustments go on top of the photo's
   own, so a preset can carry them without touching the sliders, and Subtract or Intersect takes parts out of it: all
-  but the sky, for example. Agents and scripts use `mask.add {"kind": "wholePhoto"}`. An older version of LightCraft
-  can't open a library this one wrote (its catalog format is version 42); the library as it was before is kept beside
-  it (issue #7298).
+  but the sky, for example. Agents and scripts use `mask.add {"kind": "wholePhoto"}` (issue #7298).
+- An older version of LightCraft can't open a library this one wrote (its catalog format is version 42). The desktop app
+  keeps the old catalog snapshot and log beside the library, the browser version keeps no copy, and `prefs.json` is
+  yours to back up first ([going back](catalog-persistence.md#going-back-to-an-older-version)).
 - XMP sidecars stay readable by older versions: there a Whole Photo mask is a radial gradient far larger than the
   photo, which covers all of it, and this version reads it back as Whole Photo.
 
