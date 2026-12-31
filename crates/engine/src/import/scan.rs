@@ -381,7 +381,9 @@ pub fn scan_with(mut input: ScanInput, paths: &[String], progress: &ScanProgress
     );
     let (library, naming) = (input.library(), input.naming);
     let mut out = scan_files(input, expansion.files, progress);
-    super::filter::read_marks(&mut out, &library, naming, &progress.cancel);
+    // (the web's files are in memory: there is no disk to ask about them)
+    let on_disk = cfg!(not(target_arch = "wasm32"));
+    super::filter::read_marks(&mut out, &library, naming, on_disk, &progress.cancel);
     out.truncated = expansion.truncated;
     out.unreadable = expansion.unreadable;
     out.inaccessible = expansion.inaccessible;

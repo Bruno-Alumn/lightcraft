@@ -116,11 +116,15 @@ fn packet_label(xmp: &str) -> Option<String> {
 
 /// Set the label and lock of each file `out` lists. A file the library has (a duplicate of one of its photos, by path
 /// or by content) goes by that photo's label and doesn't count as locked; for a deleted photo it keeps its own too
-/// ([`ImportCandidate::as_new`]). Any other file goes by its own ([`own_marks`]).
-pub(super) fn read_marks(out: &mut ScanOutput, library: &Catalog, naming: crate::sidecar::SidecarNaming, cancel: &std::sync::atomic::AtomicBool) {
-    // (the web has no files to look at)
-    let own = if cfg!(target_arch = "wasm32") { Vec::new() } else { own_marks(out, library, naming, cancel) };
-    let own = own.into_iter().chain(std::iter::repeat(None));
+/// ([`ImportCandidate::as_new`]). Any other file goes by its own ([`own_marks`], `on_disk` as there).
+pub(super) fn read_marks(
+    out: &mut ScanOutput,
+    library: &Catalog,
+    naming: crate::sidecar::SidecarNaming,
+    on_disk: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+) {
+    let own = own_marks(out, library, naming, on_disk, cancel);
     for (c, own) in out.candidates.iter_mut().zip(own) {
         match library_photo(library, c) {
             Some(photo) => {
@@ -145,16 +149,18 @@ fn library_photo<'a>(library: &'a Catalog, c: &ImportCandidate) -> Option<&'a li
 /// Each candidate's own label and lock, which an import of it as a new photo gives: the label from what such an import
 /// reads, its embedded XMP and its XMP sidecar, whose label wins. A browsed file has the label of its record, which the
 /// import keeps. Several files at once; `None` for the ones not reached once `cancel` is set. Nothing is read for a
-/// file of a photo the library shows, which never goes by its own.
+/// file of a photo the library shows, which never goes by its own. Without `on_disk` no file system is asked: the files
+/// have what their probes say, and no sidecar.
 fn own_marks(
     out: &ScanOutput,
     library: &Catalog,
     naming: crate::sidecar::SidecarNaming,
+    on_disk: bool,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Vec<Option<FileMarks>> {
     // the folders of files picked one by one were not listed by the walk: one listing each says which have sidecars
     let probed: Vec<String> = out.candidates.iter().filter(|c| out.probes.contains_key(&c.path)).map(|c| c.path.clone()).collect();
-    let picked_from = out.listed.unlisted(&probed);
+    let picked_from = if on_disk { out.listed.unlisted(&probed) } else { Vec::new() };
     let mut picked = ListedFolders::default();
     picked.list(&picked_from, &Default::default(), cancel);
     let picked_from: std::collections::HashSet<&Path> = picked_from.iter().map(std::path::PathBuf::as_path).collect();
@@ -166,7 +172,7 @@ fn own_marks(
             return FileMarks::default();
         }
         let Some(info) = out.probes.get(&c.path) else {
-            let locked = c.local && std::fs::metadata(&c.path).is_ok_and(|m| is_locked(&m));
+            let locked = on_disk && c.local && std::fs::metadata(&c.path).is_ok_and(|m| is_locked(&m));
             return FileMarks { label: c.label, locked };
         };
         if c.local {
@@ -174,7 +180,8 @@ fn own_marks(
         }
         let by_hand = Path::new(&c.path).parent().is_some_and(|dir| picked_from.contains(dir));
         let listed = if by_hand { &picked } else { &out.listed };
-        let sidecar = listed.find_for_import(&stems, naming, &c.path).and_then(|f| crate::sidecar::read_import_sidecar(&f));
+        let sidecar = if on_disk { listed.find_for_import(&stems, naming, &c.path) } else { None };
+        let sidecar = sidecar.and_then(|f| crate::sidecar::read_import_sidecar(&f));
         let name = sidecar.as_deref().and_then(packet_label).or_else(|| info.xmp.as_deref().and_then(packet_label));
         FileMarks { label: name.and_then(|name| library.label_from_name(&name)), locked: info.locked }
     })
@@ -184,6 +191,38 @@ fn own_marks(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Files kept in memory, as on the web, are filtered by the label in them although there is no disk to ask: a new
+    /// file, and a deleted photo's file imported as new. A Restore of that photo goes by the photo's label.
+    #[test]
+    fn a_file_in_memory_goes_by_its_embedded_label() {
+        let red = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description \
+                   xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Label=\"Red\"/></rdf:RDF></x:xmpmeta>";
+        let mut s = crate::Session::new();
+        s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
+            Ok(crate::media::ProbeInfo { format: "JPEG".into(), content_hash: Some(path.into()), xmp: Some(red.into()), ..Default::default() })
+        }));
+        let paths = ["web/1/deleted.jpg", "web/2/new.jpg"].map(String::from);
+        let id = s.catalog.alloc_photo_id();
+        let source = lightcraft_catalog::Source::File { path: paths[0].clone() };
+        let mut photo = lightcraft_catalog::Photo::new(id, source, "deleted.jpg", "JPEG", 6, 4, "2026-01-01");
+        (photo.label, photo.deleted) = (Some(ColorLabel::Green), true);
+        s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+
+        let (input, files) = crate::import::ScanInput::new(&mut s, &paths);
+        let progress = crate::import::ScanProgress::default();
+        let mut out = crate::import::scan_files(input, files, &progress);
+        read_marks(&mut out, &s.catalog, s.xmp.naming, false, &progress.cancel);
+        let shown = |label: &str, as_new| -> Vec<&str> {
+            let filter = ReviewFilter::parse(&json!({"labels": [label]})).unwrap();
+            out.candidates.iter().filter(|c| filter.shows(c, as_new)).map(|c| c.name.as_str()).collect()
+        };
+        assert_eq!(shown("red", true), ["deleted.jpg", "new.jpg"]);
+        assert_eq!(shown("none", true), [""; 0]);
+        assert_eq!(shown("green", true), [""; 0]);
+        assert_eq!(shown("green", false), ["deleted.jpg"], "a Restore brings the photo's label back");
+        assert_eq!(shown("red", false), ["new.jpg"]);
+    }
 
     /// Issue #7337: every part that is set narrows the review, and a filter that can't be read is refused.
     #[test]
