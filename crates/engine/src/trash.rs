@@ -60,6 +60,16 @@ pub trait Bin: Send + Sync {
     /// tells (then [`Bin::put_back`] can undo it); `Ok(None)`: in the Trash, somewhere.
     fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError>;
 
+    /// [`Bin::trash`], for the file the caller looked at: `still_meant` says whether that one is still at `path`. Another
+    /// one stays where it is.
+    fn trash_meant(&self, path: &Path, still_meant: &dyn Fn() -> bool) -> Result<Option<PathBuf>, BinError> {
+        if !still_meant() {
+            let why = "something else may have just been put in its place, so nothing was moved";
+            return Err(BinError::Failed(format!("{}: {why}", path.display())));
+        }
+        self.trash(path)
+    }
+
     /// Move a trashed file from `at` back to `to`, never replacing what is at `to` now.
     fn put_back(&self, at: &Path, to: &Path) -> std::io::Result<()> {
         move_back(at, to)
@@ -92,6 +102,12 @@ pub struct SystemBin;
 impl Bin for SystemBin {
     fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
         system_trash(path)
+    }
+
+    // (asked once the Recycle Bin's side has settled which file it moves, so no other one gets in between)
+    #[cfg(windows)]
+    fn trash_meant(&self, path: &Path, still_meant: &dyn Fn() -> bool) -> Result<Option<PathBuf>, BinError> {
+        recycle(path, still_meant)
     }
 
     fn works_here(&self) -> bool {
@@ -195,10 +211,10 @@ pub struct Trashed {
 }
 
 impl Trashed {
-    /// Remember the parent before moving the entry, including when this is a redo.
-    pub(crate) fn take(from: &Path, bin: &dyn Bin) -> Result<Self, BinError> {
+    /// Remember the parent before moving the entry, including when this is a redo. `still_meant`: as in [`Bin::trash_meant`].
+    pub(crate) fn take(from: &Path, bin: &dyn Bin, still_meant: &dyn Fn() -> bool) -> Result<Self, BinError> {
         let parent = RestoreParent::of(from).map_err(|e| BinError::Failed(format!("{}: its folder could not be identified: {e}", from.display())))?;
-        let now = match bin.trash(from)? {
+        let now = match bin.trash_meant(from, still_meant)? {
             None => Whereabouts::InTrash,
             Some(path) => {
                 let mark = FileMark::of(&path);
@@ -334,7 +350,7 @@ impl FileMark {
 
     /// Whether the file at `path` is known to be another one than the one `was` marked: both
     /// can be read, and they differ.
-    fn swapped(was: &Option<FileMark>, path: &Path) -> bool {
+    pub(crate) fn swapped(was: &Option<FileMark>, path: &Path) -> bool {
         matches!((was, Self::of(path)), (Some(was), Some(now)) if *was != now)
     }
 
@@ -594,7 +610,7 @@ fn take_again(r: &Restored, bin: &dyn Bin) -> (Trashed, bool) {
         return (in_place(r), false);
     }
     let mark = FileMark::of(&r.from);
-    match Trashed::take(&r.from, bin) {
+    match Trashed::take(&r.from, bin, &|| !FileMark::swapped(&mark, &r.from)) {
         Ok(t) => (t, true),
         Err(BinError::Lost(why)) => (Trashed::lost(&r.from, why, mark), true),
         Err(BinError::NoTrash | BinError::Failed(_)) => (in_place(r), false),
@@ -827,17 +843,36 @@ fn system_trash_here(folder: &Path) -> TrashHere {
 
 #[cfg(windows)]
 fn system_trash(path: &Path) -> Result<Option<PathBuf>, BinError> {
+    recycle(path, &|| true)
+}
+
+#[cfg(windows)]
+fn recycle(path: &Path, still_meant: &dyn Fn() -> bool) -> Result<Option<PathBuf>, BinError> {
     refuse_folder(path)?;
-    lightcraft_recycle::recycle(path).map(Some).map_err(|e| match e {
+    lightcraft_recycle::recycle(path, still_meant).map(Some).map_err(not_recycled)
+}
+
+#[cfg(windows)]
+pub(crate) fn not_recycled(e: lightcraft_recycle::Error) -> BinError {
+    match e {
         lightcraft_recycle::Error::NoBin => BinError::NoTrash,
         lightcraft_recycle::Error::Failed(why) | lightcraft_recycle::Error::Replaced(why) => BinError::Failed(why),
         lightcraft_recycle::Error::Lost(why) => BinError::Lost(why),
-    })
+    }
 }
 
 #[cfg(windows)]
 fn system_trash_here(folder: &Path) -> TrashHere {
-    if lightcraft_recycle::can_have_bin(folder) { TrashHere::Unknown } else { TrashHere::No }
+    bin_on(lightcraft_recycle::disk_of(folder))
+}
+
+/// Only a disk known to have no bin is one without a Trash: its files may be erased.
+#[cfg(windows)]
+pub(crate) fn bin_on(disk: lightcraft_recycle::Disk) -> TrashHere {
+    match disk {
+        lightcraft_recycle::Disk::Other => TrashHere::No,
+        lightcraft_recycle::Disk::Fixed | lightcraft_recycle::Disk::Unknown => TrashHere::Unknown,
+    }
 }
 
 #[cfg(not(any(unix, windows)))]

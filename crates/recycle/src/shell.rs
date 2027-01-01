@@ -26,29 +26,46 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, IsWindowVisible, PostMessageW, WM_CLOSE};
 use windows::core::{BOOL, HRESULT, PCWSTR, Ref, Result, implement_decl};
 
-use crate::Error;
+use crate::{Disk, Error};
 
 /// `GetDriveTypeW` for a disk that stays in the computer (or one like it, on a cable).
 const DRIVE_FIXED: u32 = 3;
+/// `GetDriveTypeW` can't tell.
+const DRIVE_UNKNOWN: u32 = 0;
+/// `GetDriveTypeW` finds no disk there (it may be away for a moment).
+const DRIVE_NO_ROOT_DIR: u32 = 1;
 
 /// A file's number on its volume, and the volume's.
 pub type FileNumber = (u64, [u8; 16]);
 
 /// The number of the file (or link itself) at `path`. `None`: there is none, or the disk doesn't say.
-pub fn file_id(path: &Path) -> Option<FileNumber> {
+pub(crate) fn file_id(path: &Path) -> Option<FileNumber> {
+    seen(path).ok()?.number
+}
+
+/// A file as it was at one moment.
+pub(crate) struct Seen {
+    pub(crate) size: u64,
+    /// `None`: the disk doesn't number its files.
+    pub(crate) number: Option<FileNumber>,
+}
+
+/// The size and the number of the one file (or link itself) that is at `path` now. An error: there is none, or it can't
+/// be opened (a folder can't).
+pub(crate) fn seen(path: &Path) -> std::io::Result<Seen> {
     use std::os::windows::fs::OpenOptionsExt;
     /// The link itself, not what it leads to.
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     // (no access is asked for, so a file another program has open answers too)
-    let file = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
+    let file = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    let size = file.metadata()?.len();
     let mut info = FILE_ID_INFO::default();
     // SAFETY: the open `file` owns the handle for the call, and the writable buffer has exactly the type and size asked
     // for with `FileIdInfo`.
     let asked =
         unsafe { GetFileInformationByHandleEx(HANDLE(file.as_raw_handle()), FileIdInfo, (&raw mut info).cast(), size_of::<FILE_ID_INFO>() as u32) };
-    asked.ok()?;
     let id = info.FileId.Identifier;
-    (id != [0; 16]).then_some((info.VolumeSerialNumber, id))
+    Ok(Seen { size, number: (asked.is_ok() && id != [0; 16]).then_some((info.VolumeSerialNumber, id)) })
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -179,7 +196,7 @@ pub(crate) fn recycle(path: &Path, before: Option<FileNumber>) -> std::result::R
     let ran = run(path, &said);
     let said = std::mem::take(&mut *said.lock().unwrap_or_else(PoisonError::into_inner));
     if said.replaced {
-        return Err(Error::Replaced("something else may have just been put in its place, so nothing was moved".into()));
+        return Err(Error::Replaced(crate::REPLACED.into()));
     }
     if said.not_the_bin {
         return Err(Error::NoBin);
@@ -247,10 +264,19 @@ fn top_of(path: &Path) -> Option<Vec<u16>> {
     unsafe { GetVolumePathNameW(PCWSTR(name.as_ptr()), &mut top) }.is_ok().then_some(top)
 }
 
-/// Whether `folder` is on a fixed disk.
-pub(crate) fn on_fixed_disk(folder: &Path) -> bool {
+/// What kind of disk `folder` is on.
+pub(crate) fn disk_of(folder: &Path) -> Disk {
     // SAFETY: `top` is NUL-terminated and outlives the call.
-    top_of(folder).is_some_and(|top| unsafe { GetDriveTypeW(PCWSTR(top.as_ptr())) } == DRIVE_FIXED)
+    disk_of_type(top_of(folder).map(|top| unsafe { GetDriveTypeW(PCWSTR(top.as_ptr())) }))
+}
+
+/// The disk `GetDriveTypeW` answers this for. `None`: the top of the disk wasn't found, so it wasn't asked.
+pub(crate) fn disk_of_type(answer: Option<u32>) -> Disk {
+    match answer {
+        Some(DRIVE_FIXED) => Disk::Fixed,
+        None | Some(DRIVE_UNKNOWN | DRIVE_NO_ROOT_DIR) => Disk::Unknown,
+        Some(_) => Disk::Other,
+    }
 }
 
 /// Closes the windows the shell opened on `thread`, which is what their Cancel or No does. (The thread

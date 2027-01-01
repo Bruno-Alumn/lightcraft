@@ -1383,6 +1383,8 @@ fn an_import_that_could_not_be_saved_counts_as_failed() {
     // so does an export that wrote its files or sheet but could not save their History boundaries
     assert!(crate::result_failed(&json!({"files": [{"path": "a.jpg"}], "notSaved": "disk full"})));
     assert!(crate::result_failed(&json!({"path": "sheet.pdf", "pages": 1, "notSaved": "disk full"})));
+    // and files moved to the Trash, whether or not some were erased
+    assert!(crate::result_failed(&json!({"removed": 1, "trashed": 1, "erased": 0, "notSaved": "disk full"})));
 }
 
 /// Edit In and Open Original answer with what they did when the editor doesn't open a file, or a photo gets no copy: a

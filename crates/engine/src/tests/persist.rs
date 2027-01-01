@@ -367,6 +367,43 @@ impl crate::trash::Bin for PartTrashBin {
     }
 }
 
+/// Loses every sidecar, and a file named `lost`: gone from its folder, and it can't say where to.
+struct LosesSome;
+
+impl crate::trash::Bin for LosesSome {
+    fn trash(&self, path: &std::path::Path) -> Result<Option<std::path::PathBuf>, crate::trash::BinError> {
+        std::fs::remove_file(path).map_err(|e| crate::trash::BinError::Failed(e.to_string()))?;
+        if path.extension().is_some_and(|x| x == "xmp") || path.file_stem().is_some_and(|name| name == "lost") {
+            Err(crate::trash::BinError::Lost("look for it".into()))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+/// Where to look for a lost file is told once, so a failed save must not take its place.
+#[test]
+fn lost_files_are_told_even_when_the_catalog_cannot_be_saved() {
+    let dir = super::TestDir::new("lost-unsaved");
+    let [src, lost] = ["a.png", "lost.png"].map(|name| dir.canonicalize().unwrap().join(name));
+    super::import_move::write_png(&src, 7);
+    super::import_move::write_png(&lost, 8);
+    let store = Flaky::default();
+    let mut s = open(&store, true).with_fs();
+    s.trash = Arc::new(LosesSome);
+    let ids = s.execute("library.import", &json!({"paths": [src, lost]})).unwrap()["imported"].clone();
+    assert_eq!(ids.as_array().map(Vec::len), Some(2));
+    std::fs::write(src.with_extension("xmp"), "<xmp/>").unwrap();
+    store.set_failing(true);
+
+    let r = s.execute("photo.trashFiles", &json!({"ids": ids})).expect("what was lost is told");
+    assert_eq!((r["removed"].as_u64(), r["erased"].as_u64()), (Some(1), Some(0)), "{r}");
+    assert!(r["sidecarsLost"][0]["why"].as_str().is_some_and(|why| why.contains("look for it")), "{r}");
+    let failed = &r["failed"][0];
+    assert!(failed["path"].as_str().is_some_and(|path| path.ends_with("lost.png")) && failed["why"] == "look for it", "{r}");
+    assert!(r["notSaved"].as_str().is_some_and(|e| e.contains("disk full")), "{r}");
+}
+
 /// Background work is finished after its files moved: a failed save must not lose the report.
 #[test]
 fn a_background_trash_job_is_told_even_when_the_catalog_cannot_be_saved() {

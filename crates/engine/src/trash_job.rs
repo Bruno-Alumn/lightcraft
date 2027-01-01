@@ -1202,7 +1202,11 @@ impl<'a> Worker<'a> {
         if self.stopped_at(p) {
             return;
         }
-        match Trashed::take(&p.file, self.bin) {
+        // (what was looked at above, and asked about, is what goes: a sync program can put another file there any time)
+        let looked_at = attempted_identity.or_else(|| EraseIdentity::read(&p.file));
+        let still_meant =
+            || self.marks.is_none_or(|marks| marks.still(p.id, &p.file)) && (looked_at.is_none() || EraseIdentity::read(&p.file) == looked_at);
+        match Trashed::take(&p.file, self.bin, &still_meant) {
             Ok(original) => {
                 #[cfg(unix)]
                 if let (Some((before, handle)), Whereabouts::At { path, .. }) = (link, &original.now) {
@@ -1622,7 +1626,7 @@ impl Sidecars<'_> {
                 continue;
             }
             let mark = FileMark::of(&sidecar);
-            let went = match Trashed::take(&sidecar, self.bin) {
+            let went = match Trashed::take(&sidecar, self.bin, &|| !FileMark::swapped(&mark, &sidecar)) {
                 // (it isn't left: undo tells of it)
                 Err(BinError::Lost(why)) => Ok(Trashed::lost(&sidecar, why, mark)),
                 other => other,

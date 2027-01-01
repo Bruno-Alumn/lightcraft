@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use lightcraft_catalog::{Op, Photo, Source};
-use lightcraft_recycle::Error;
-use serde_json::json;
+use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+use lightcraft_recycle::{Disk, Error};
+use serde_json::{Value, json};
 
 use crate::Session;
-use crate::trash::{Bin, BinError, SystemBin};
+use crate::trash::{Bin, BinError, SystemBin, TrashHere, bin_on, not_recycled};
 
 /// A folder of the test's own, removed at the end, and what the test put into the Recycle Bin with it.
 struct Folder(PathBuf, RefCell<Vec<PathBuf>>);
@@ -101,19 +101,108 @@ fn a_file_goes_to_the_recycle_bin_and_comes_back() {
 fn a_file_put_in_the_place_of_the_one_meant_is_not_recycled() {
     let folder = Folder::new("replaced");
     let (photo, aside) = (folder.file("1.nef", "photo"), folder.0.join("aside.nef"));
-    let said = lightcraft_recycle::recycle_through(&photo, |name, before| {
+    let swap = |at_once: bool| {
         std::fs::rename(&photo, &aside).unwrap();
-        folder.file("1.nef", "another");
-        lightcraft_recycle::on_its_thread(name, before)
-    });
-    if said == Err(Error::NoBin) {
-        lightcraft_testkit::skip!(System, "the temporary folder's disk has no Recycle Bin");
-        return;
+        if at_once {
+            folder.file("1.nef", "another");
+        }
+    };
+    // when the shell is asked, while the disk is looked at, and with nothing there in between
+    for (while_looking, at_once) in [(false, true), (true, true), (true, false)] {
+        folder.file("1.nef", "photo");
+        let disk = |of: &Path| {
+            if while_looking {
+                swap(at_once);
+            }
+            lightcraft_recycle::disk_of(of)
+        };
+        let said = lightcraft_recycle::recycle_through(
+            &photo,
+            || true,
+            disk,
+            |name, before| {
+                if !while_looking {
+                    swap(at_once);
+                }
+                folder.file("1.nef", "another");
+                lightcraft_recycle::on_its_thread(name, before)
+            },
+        );
+        if said == Err(Error::NoBin) {
+            lightcraft_testkit::skip!(System, "the temporary folder's disk has no Recycle Bin");
+            return;
+        }
+        folder.1.borrow_mut().extend(said.clone().ok());
+        assert!(matches!(said, Err(Error::Replaced(_))), "{while_looking} {at_once}: {said:?}");
+        assert_eq!(std::fs::read_to_string(&photo).unwrap(), "another");
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "photo");
     }
-    folder.1.borrow_mut().extend(said.clone().ok());
-    assert!(matches!(said, Err(Error::Replaced(_))), "{said:?}");
+}
+
+/// A session with the photo `1.nef` of `folder`, and its answer to `photo.trashFiles` with `bin` as the Trash.
+fn trash_photo(photo: &Path, bin: Arc<dyn Bin>, no_trash: &str) -> (Session, PhotoId, crate::Result<Value>) {
+    let mut s = Session::new();
+    s.trash = bin;
+    let id = s.catalog.alloc_photo_id();
+    let source = Source::File { path: photo.to_string_lossy().into_owned() };
+    let added = Photo::new(id, source, "1.nef", "NEF", 60, 40, "2026-01-01T10:00:00");
+    s.commit("Add Photo", Op::AddPhoto { photo: Box::new(added) }).unwrap();
+    s.selection.ids = vec![id];
+    s.selection.active = Some(id);
+    let answer = s.execute("photo.trashFiles", &json!({"ids": [id.0], "noTrash": no_trash}));
+    (s, id, answer)
+}
+
+/// The real Recycle Bin, but another file takes the photo's place just before the move, after LightCraft looked at the
+/// photo's file.
+struct AnotherTakesThePlace;
+
+impl Bin for AnotherTakesThePlace {
+    fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
+        SystemBin.trash(path)
+    }
+    fn trash_meant(&self, path: &Path, still_meant: &dyn Fn() -> bool) -> Result<Option<PathBuf>, BinError> {
+        std::fs::rename(path, path.with_file_name("aside.nef")).unwrap();
+        std::fs::write(path, "another").unwrap();
+        SystemBin.trash_meant(path, still_meant)
+    }
+}
+
+/// The move is for the file LightCraft looked at, not for whatever is at its path when the move begins.
+#[test]
+fn a_file_put_in_the_place_of_the_photos_before_the_move_stays() {
+    let folder = Folder::new("replaced-before");
+    let photo = folder.file("1.nef", "photo");
+    let (s, id, answer) = trash_photo(&photo, Arc::new(AnotherTakesThePlace), "keep");
     assert_eq!(std::fs::read_to_string(&photo).unwrap(), "another");
-    assert_eq!(std::fs::read_to_string(&aside).unwrap(), "photo");
+    assert!(s.catalog.photo(id).is_some(), "the photo stays in the library");
+    let why = answer.expect_err("nothing was moved").to_string();
+    assert!(why.contains("nothing was moved"), "{why}");
+}
+
+/// A Recycle Bin on a disk Windows calls `.0`. The shell is never asked.
+struct OnDisk(Disk);
+
+impl Bin for OnDisk {
+    fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
+        let said = lightcraft_recycle::recycle_through(path, || true, |_| self.0, |_, _| Err(Error::Failed("the shell was asked".into())));
+        said.map(Some).map_err(not_recycled)
+    }
+    fn trash_here(&self, _folder: &Path) -> TrashHere {
+        bin_on(self.0)
+    }
+}
+
+/// "Erase where there is no Trash" is for disks known to have none, not for one Windows can't tell about just then.
+#[test]
+fn a_file_on_a_disk_that_cannot_be_looked_up_is_never_erased() {
+    for (disk, erased) in [(Disk::Unknown, false), (Disk::Other, true)] {
+        let folder = Folder::new("no-answer");
+        let photo = folder.file("1.nef", "photo");
+        let (s, id, answer) = trash_photo(&photo, Arc::new(OnDisk(disk)), "delete");
+        assert_eq!((photo.exists(), s.catalog.photo(id).is_some()), (!erased, !erased), "{disk:?}: {answer:?}");
+        assert_eq!(answer.is_ok(), erased, "{disk:?}: {answer:?}");
+    }
 }
 
 /// The real Recycle Bin, but a folder with a file in it takes the photo's place between LightCraft's look at the photo's
@@ -123,18 +212,15 @@ struct FolderTakesThePlace(Mutex<Option<Result<PathBuf, Error>>>);
 
 impl Bin for FolderTakesThePlace {
     fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
-        let said = lightcraft_recycle::recycle_through(path, |name, before| {
+        let put_folder = |name: &Path, before| {
             std::fs::rename(path, path.with_file_name("aside.nef")).unwrap();
             std::fs::create_dir(path).unwrap();
             std::fs::write(path.join("keep.txt"), "keep").unwrap();
             lightcraft_recycle::on_its_thread(name, before)
-        });
+        };
+        let said = lightcraft_recycle::recycle_through(path, || true, lightcraft_recycle::disk_of, put_folder);
         *self.0.lock().unwrap() = Some(said.clone());
-        said.map(Some).map_err(|e| match e {
-            Error::NoBin => BinError::NoTrash,
-            Error::Failed(why) | Error::Replaced(why) => BinError::Failed(why),
-            Error::Lost(why) => BinError::Lost(why),
-        })
+        said.map(Some).map_err(not_recycled)
     }
 }
 
@@ -144,15 +230,7 @@ fn a_folder_put_in_the_place_of_the_file_meant_is_not_recycled() {
     let folder = Folder::new("replaced-by-folder");
     let photo = folder.file("1.nef", "photo");
     let bin = Arc::new(FolderTakesThePlace::default());
-    let mut s = Session::new();
-    s.trash = bin.clone();
-    let id = s.catalog.alloc_photo_id();
-    let source = Source::File { path: photo.to_string_lossy().into_owned() };
-    let added = Photo::new(id, source, "1.nef", "NEF", 60, 40, "2026-01-01T10:00:00");
-    s.commit("Add Photo", Op::AddPhoto { photo: Box::new(added) }).unwrap();
-    s.selection.ids = vec![id];
-    s.selection.active = Some(id);
-    let answer = s.execute("photo.trashFiles", &json!({"ids": [id.0]}));
+    let (s, id, answer) = trash_photo(&photo, bin.clone(), "keep");
     let said = bin.0.lock().unwrap().take().expect("the photo's file was offered to the Recycle Bin");
     if said == Err(Error::NoBin) {
         lightcraft_testkit::skip!(System, "the temporary folder's disk has no Recycle Bin");
@@ -176,7 +254,7 @@ fn only_the_file_meant_counts_as_recycled() {
     let recycle = |replaced: bool, taken: bool, says_where: bool| {
         folder.file("1.nef", "photo");
         folder.file("2.nef", "another");
-        lightcraft_recycle::recycle_through(&photo, |name, _| {
+        let shell = |name: &Path, _| {
             if replaced {
                 std::fs::rename(name, &aside).unwrap();
                 std::fs::rename(&other, name).unwrap();
@@ -185,7 +263,8 @@ fn only_the_file_meant_counts_as_recycled() {
                 std::fs::rename(name, &moved).unwrap();
             }
             Ok(says_where.then(|| moved.clone()))
-        })
+        };
+        lightcraft_recycle::recycle_through(&photo, || true, lightcraft_recycle::disk_of, shell)
     };
     let itself = recycle(false, true, true);
     if itself == Err(Error::NoBin) {

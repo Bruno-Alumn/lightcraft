@@ -40,32 +40,59 @@ pub enum Error {
 /// (It is not [`Error::NoBin`], as the bin takes the disk's other files.)
 const TOO_LARGE: &str = "the file is too large for the Recycle Bin of its disk";
 
+const REPLACED: &str = "something else may have just been put in its place, so nothing was moved";
+
+/// The disk a folder is on, as far as the Recycle Bin goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disk {
+    /// One that stays in the computer: it has a bin, unless the person turned it off.
+    Fixed,
+    /// A network share, a memory card, a USB stick and the like: it has none.
+    Other,
+    /// Windows can't tell just now. (Never taken for a disk without a bin: its files could then be erased.)
+    Unknown,
+}
+
 /// How often to look for a question of the shell's (moving a file takes far less).
 const QUESTION_CHECK: Duration = Duration::from_millis(200);
 
 /// Moves the file (or link) at `path` to the Recycle Bin, and says where it is there. Without a
 /// file there it is an error, whatever Windows says: it calls a file deleted for good a success too.
-pub fn recycle(path: &Path) -> Result<PathBuf, Error> {
-    recycle_through(path, on_its_thread)
+///
+/// `still_meant` says whether the file at `path` is still the one the caller looked at. It is asked once the file to move
+/// is settled: one that takes its place later is not moved.
+pub fn recycle(path: &Path, still_meant: impl FnOnce() -> bool) -> Result<PathBuf, Error> {
+    recycle_through(path, still_meant, disk_of, on_its_thread)
 }
 
-/// [`recycle`], with the shell's part given: `ask` gets the file's name and its number. (For tests, which put another file
-/// at the path before the shell takes it, or answer for the shell.)
+/// [`recycle`], with the system's parts given: `disk` gets the file's folder, and `ask`, the shell's part, the file's name
+/// and its number. (For tests, which put another file at the path meanwhile, or answer for the system.)
 #[doc(hidden)]
-pub fn recycle_through(path: &Path, ask: impl FnOnce(&Path, Option<shell::FileNumber>) -> Result<Option<PathBuf>, Error>) -> Result<PathBuf, Error> {
+pub fn recycle_through(
+    path: &Path,
+    still_meant: impl FnOnce() -> bool,
+    disk: impl FnOnce(&Path) -> Disk,
+    ask: impl FnOnce(&Path, Option<shell::FileNumber>) -> Result<Option<PathBuf>, Error>,
+) -> Result<PathBuf, Error> {
+    let failed = |why: &str| Error::Failed(format!("{}: {why}", path.display()));
     let name = shell_name(path)?;
-    let size = std::fs::symlink_metadata(verbatim(&name)).map_err(|e| Error::Failed(format!("{}: {e}", path.display())))?.len();
-    let folder = real_folder(name.parent().unwrap_or(&name));
-    if !shell::on_fixed_disk(&folder) {
-        return Err(Error::NoBin);
+    // (first of all: whatever is at the path after this is held against it)
+    let file = shell::seen(&verbatim(&name)).map_err(|e| failed(&e.to_string()))?;
+    if !still_meant() {
+        return Err(Error::Replaced(format!("{}: {REPLACED}", path.display())));
     }
-    match shell::limits(&folder) {
+    let folder = name.parent().unwrap_or(&name);
+    match disk(folder) {
+        Disk::Fixed => {}
+        Disk::Other => return Err(Error::NoBin),
+        Disk::Unknown => return Err(failed("Windows can't tell just now whether its disk has a Recycle Bin, so it was left where it is")),
+    }
+    match shell::limits(&real_folder(folder)) {
         Some(bin) if bin.off => return Err(Error::NoBin),
-        Some(bin) if size > bin.largest => return Err(Error::Failed(format!("{}: {TOO_LARGE}", path.display()))),
+        Some(bin) if file.size > bin.largest => return Err(failed(TOO_LARGE)),
         _ => {}
     }
-    let before = shell::file_id(&verbatim(&name));
-    outcome(path, ask(&name, before), before, || still_there(&name, before))
+    outcome(path, ask(&name, file.number), file.number, || still_there(&name, file.number))
 }
 
 /// Whether the file at `path` is certainly not the one that had the number `before`.
@@ -73,11 +100,16 @@ fn is_another(path: &Path, before: Option<shell::FileNumber>) -> bool {
     before.zip(shell::file_id(&verbatim(path))).is_some_and(|(was, is)| was != is)
 }
 
-/// Whether the shell may take what is at `path` for the file that had the number `before`. A folder never is one (the
-/// whole of it would go), and neither is anything whose number can't be read when the file had one.
+/// Whether what is at `path` can be taken for the file that had the number `before`, by the shell or as what it moved. A
+/// folder never is one (the whole of it would go), and neither is anything whose number can't be read when the file had one.
 fn is_the_file(path: &Path, before: Option<shell::FileNumber>) -> bool {
     let path = verbatim(path);
-    std::fs::symlink_metadata(&path).is_ok_and(|is| !is.is_dir()) && (before.is_none() || shell::file_id(&path) == before)
+    std::fs::symlink_metadata(&path).is_ok_and(|is| may_be(is.is_dir(), shell::file_id(&path), before))
+}
+
+/// [`is_the_file`], from what was read of the path: whether a folder is there, and the number (`None`: it can't be read).
+fn may_be(is_dir: bool, now: Option<shell::FileNumber>, before: Option<shell::FileNumber>) -> bool {
+    !is_dir && (before.is_none() || now == before)
 }
 
 /// Whether the file that was at `name` as `before` ([`shell::file_id`]) still is. `None`: something is there, or the
@@ -104,7 +136,10 @@ fn outcome(
         // (a file keeps its number on its way to the bin, which is on the same disk)
         Ok(Some(at)) if is_another(&at, before) => lost("another file was put in its place, and Windows moved that one"),
         // (that another file has its old name by now changes nothing)
-        Ok(Some(at)) if std::fs::symlink_metadata(&at).is_ok() => Ok(at),
+        Ok(Some(at)) if is_the_file(&at, before) => Ok(at),
+        Ok(Some(at)) if std::fs::symlink_metadata(verbatim(&at)).is_ok() => {
+            lost("Windows moved something, and it can't be told whether it is this file")
+        }
         Ok(_) => match still_there() {
             Some(true) => failed("Windows says the file is in the Recycle Bin, but it is still in its folder"),
             Some(false) => lost("Windows took the file away without saying where it is"),
@@ -138,9 +173,9 @@ pub fn on_its_thread(name: &Path, before: Option<shell::FileNumber>) -> Result<O
     }
 }
 
-/// Whether the disk `folder` is on can have a Recycle Bin: only fixed disks do.
-pub fn can_have_bin(folder: &Path) -> bool {
-    shell::on_fixed_disk(&real_folder(folder))
+/// The disk `folder` is on: only fixed disks can have a Recycle Bin.
+pub fn disk_of(folder: &Path) -> Disk {
+    shell::disk_of(&real_folder(folder))
 }
 
 /// The folder on the disk it is really on: a link may lead to another one.
@@ -221,6 +256,20 @@ fn verbatim(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    /// A disk that is not there just now is not one without a Recycle Bin: files on those can be erased.
+    #[test]
+    fn a_disk_that_cannot_be_looked_up_is_unknown() {
+        assert_eq!(disk_of(Path::new(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\photos")), Disk::Unknown);
+        // (what `GetDriveTypeW` answers when it can't tell, and when it finds no disk)
+        for answer in [0, 1] {
+            assert_eq!(shell::disk_of_type(Some(answer)), Disk::Unknown, "{answer}");
+        }
+        // (a memory card and a network share)
+        for answer in [2, 4] {
+            assert_eq!(shell::disk_of_type(Some(answer)), Disk::Other, "{answer}");
+        }
+    }
+
     /// The shell answers without a place in the Recycle Bin. The file counts as still in its folder only while it is the
     /// very same one: not when a sync program has put another file there by then, nor when nobody can tell.
     #[test]
@@ -239,6 +288,14 @@ mod tests {
         };
         assert_eq!(lost(before), [false; 3], "it is still there");
         assert_eq!(lost(None), [true, true, false], "it can't be told");
+        // (what the shell says it moved must be the file, not a folder nor something that can't be told)
+        let moved_to = |at: &Path, before: Option<shell::FileNumber>| outcome(&file, Ok(Some(at.to_path_buf())), before, || Some(false));
+        assert_eq!(moved_to(&file, before), Ok(file.clone()));
+        for before in [before, None] {
+            assert!(matches!(moved_to(&dir, before), Err(Error::Lost(_))), "a folder was moved");
+        }
+        assert!(!may_be(false, None, before), "its number can't be read");
+        assert!(may_be(false, None, None), "a disk that numbers no files");
         std::fs::rename(&other, &file).unwrap();
         assert_eq!(lost(before), [true; 3], "another file has its name");
         std::fs::remove_file(&file).unwrap();
