@@ -19,6 +19,7 @@
 //! session. An abandoned job tries to restore its files, but its retry queue is in memory.
 //! The synchronous commands run these steps on the session's thread.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ffi::OsString;
@@ -518,10 +519,9 @@ impl TrashPlan {
             }
         }
         let mut owners = Ownership::default();
-        for (_, path) in paths.filter(|(id, _)| !self.going.contains(id)) {
-            if check_trash_path(Path::new(path)).is_err() {
-                continue;
-            }
+        // (a photo named whose path is refused stays too)
+        for (_, path) in paths.filter(|(id, path)| !self.going.contains(id) || check_trash_path(Path::new(path)).is_err()) {
+            let path = &*used_path(path);
             let Some(keys) = photo_folder_index_key(path).and_then(|key| folders.get(&key)) else { continue };
             let name = file_name_index_key(path).unwrap_or_default();
             for &key in keys {
@@ -755,7 +755,16 @@ fn check_trash_path(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Resolve a folder for ownership and disk checks only if its spelling identifies it unambiguously.
+/// The path of the file that a photo recorded at `path` uses. Windows reads `Photos.\1.nef` and `Photos\1.nef.` as
+/// `Photos\1.nef`: such a path is refused for a file that is to go, but a photo that stays keeps the file it means.
+fn used_path(path: &str) -> Cow<'_, str> {
+    if check_trash_path(Path::new(path)).is_ok() {
+        return path.into();
+    }
+    std::path::absolute(path).map_or(path.into(), |p| p.to_string_lossy().into_owned().into())
+}
+
+/// Resolve the folder of a file that is to go only if its spelling identifies it unambiguously.
 fn canonical_trash_folder(folder: &Path) -> Option<PathBuf> {
     check_trash_path(folder).ok()?;
     folder.canonicalize().ok()
@@ -1437,13 +1446,10 @@ impl EntryOwners {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let mut at = PathBuf::from(path);
+            let mut at = PathBuf::from(&*used_path(path));
             let mut followed = HashSet::new();
             while let (Some(parent), Some(name)) = (at.parent(), at.file_name()) {
-                if check_trash_path(&at).is_err() {
-                    break;
-                }
-                let resolved = folders.entry(parent.to_path_buf()).or_insert_with(|| canonical_trash_folder(parent));
+                let resolved = folders.entry(parent.to_path_buf()).or_insert_with(|| std::fs::canonicalize(parent).ok());
                 let Some(folder) = resolved else { break };
                 let entry = folder.join(name);
                 if followed.contains(&entry) || cancel.load(Ordering::Relaxed) {
@@ -1816,15 +1822,14 @@ impl<'a> NewOwners<'a> {
         // Completing already-started moves or putting them back is required even after a stop.
         let originals = EntryOwners::new(paths.iter().copied(), &wanted, moved_links, &AtomicBool::new(false));
         let mut beside = Kept::default();
-        let mut folders = HashMap::new();
+        let mut folders: HashMap<PathBuf, _> = HashMap::new();
         for (_, path) in paths {
-            if check_trash_path(Path::new(path)).is_err() {
-                continue;
-            }
+            let path = &*used_path(path);
             beside.add(path);
             let path = Path::new(path);
             if let Some(parent) = path.parent() {
-                let key = folders.entry(parent).or_insert_with(|| canonical_trash_folder(parent).map(|p| folder_index_key(&p.to_string_lossy())));
+                let key =
+                    folders.entry(parent.to_path_buf()).or_insert_with(|| parent.canonicalize().ok().map(|p| folder_index_key(&p.to_string_lossy())));
                 if let Some(key) = key {
                     beside.add_under(key, path);
                 }

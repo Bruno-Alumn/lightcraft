@@ -2,8 +2,9 @@
 //! out again, so nothing is left there.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -13,6 +14,7 @@ use serde_json::json;
 
 use crate::Session;
 use crate::trash::{Bin, BinError, FileMark, SystemBin, TrashHere, TrashStep, Whereabouts, recycle_error, trash_here_for_drive};
+use crate::trash_job::TrashPlan;
 
 /// A folder of the test's own, removed at the end, and what the test put into the Recycle Bin with it.
 struct Folder(PathBuf, RefCell<Vec<PathBuf>>);
@@ -491,6 +493,52 @@ fn a_catalog_path_that_windows_would_shorten_keeps_both_files_and_the_photo() {
             assert!(why.contains("Windows would shorten"), "{why}");
         }
         std::fs::remove_file(&original).unwrap();
+    }
+}
+
+/// Windows reads `Photos.\1.nef` and `Photos\1.nef.` as `Photos\1.nef`. Such a path is refused for the photo that is to
+/// go, but a photo that stays still uses the file, and the sidecar beside it.
+#[test]
+fn a_photo_that_stays_keeps_its_file_however_windows_shortens_its_path() {
+    enum Stays {
+        NotNamed,
+        NamedToo,
+        AddedMeanwhile,
+    }
+    for spelling in [r"Photos.\Trip\1.nef", r"Photos\Trip.\1.nef", r"Photos\Trip\1.nef.", r"Photos\Trip\1.nef "] {
+        for how in [Stays::NotNamed, Stays::NamedToo, Stays::AddedMeanwhile] {
+            let folder = Folder::new("staying-spelling");
+            std::fs::create_dir_all(folder.0.join(r"Photos\Trip")).unwrap();
+            let file = folder.file(r"Photos\Trip\1.nef", "photo");
+            let sidecar = folder.file(r"Photos\Trip\1.xmp", "sidecar");
+            let spelled = folder.0.join(spelling);
+            assert_eq!(std::fs::read_to_string(&spelled).unwrap(), "photo", "{spelling}");
+            let mut s = Session::new();
+            let going = add_photo(&mut s, &file);
+            let never = AtomicBool::new(false);
+            let (stays, named) = match how {
+                Stays::NotNamed => (Some(add_photo(&mut s, &spelled)), vec![going]),
+                Stays::NamedToo => {
+                    let stays = add_photo(&mut s, &spelled);
+                    (Some(stays), vec![stays, going])
+                }
+                Stays::AddedMeanwhile => (None, vec![going]),
+            };
+            let plan = TrashPlan::new(&s, &named, "photo.trashFiles").unwrap();
+            let survey = plan.survey(&never, None);
+            let work = plan.work(&s, survey, &HashSet::new(), &never, None).unwrap();
+            let stays = stays.unwrap_or_else(|| add_photo(&mut s, &spelled));
+            let answer = work.finish(&mut s, "photo.trashFiles").result;
+            if let Some(TrashStep::PutBack(taken)) = s.undo.last().and_then(|entry| entry.trash.as_ref()) {
+                let now = taken.iter().flat_map(|group| std::iter::once(&group.original).chain(&group.sidecars)).map(|t| &t.now);
+                folder.1.borrow_mut().extend(now.filter_map(|now| match now {
+                    Whereabouts::At { path, .. } => Some(path.clone()),
+                    _ => None,
+                }));
+            }
+            assert!(file.is_file() && sidecar.is_file(), "{spelling}: {answer:?}");
+            assert!(s.catalog.photo(stays).is_some(), "{spelling}: {answer:?}");
+        }
     }
 }
 
