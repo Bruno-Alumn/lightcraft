@@ -151,8 +151,8 @@ impl SettingsLock {
         let path = dir.join("settings.json.lock");
         let (file, _) = lightcraft_catalog::safe_file::open_or_create_regular(&path, std::fs::OpenOptions::new().read(true).write(true))
             .map_err(|e| fail(&format!("could not open {}", path.display()), e))?;
-        let locked = match file.try_lock() {
-            Ok(()) => Ok(()),
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { file })),
             Err(std::fs::TryLockError::WouldBlock) => {
                 #[cfg(test)]
                 LOCK_WAIT.with_borrow(|tx| {
@@ -160,17 +160,14 @@ impl SettingsLock {
                         let _ = tx.send(());
                     }
                 });
-                file.lock()
+                file.lock().map_err(|e| fail(&format!("could not lock {}", path.display()), e))?;
+                Ok(Some(Self { file }))
             }
-            Err(std::fs::TryLockError::Error(e)) => Err(e),
-        };
-        match locked {
-            Ok(()) => Ok(Some(Self { file })),
-            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-                log::warn!("{}: file locking unsupported ({e}); updating settings without a lock", path.display());
+            // (a share without a lock manager fails with an error of any kind, as the library's own lock expects)
+            Err(std::fs::TryLockError::Error(e)) => {
+                log::warn!("{}: no file locking here ({e}); updating settings without a lock", path.display());
                 Ok(None)
             }
-            Err(e) => Err(fail(&format!("could not lock {}", path.display()), e)),
         }
     }
 }
@@ -514,6 +511,10 @@ fn install_file(s: &mut Session, c: &str, src: &Path, ins: Inspection, acknowled
     // the newest model is the one in use (the earlier one stays installed, and `faces.models.select` switches back)
     let now = if activate && m.role == Role::Embedder {
         let (st, _) = update_settings(&dir, |st| {
+            // checked under the lock: another session may have removed the model since it was put there
+            if !installed_models(&dir).iter().any(|i| i.manifest.id == m.id) {
+                return Err(bad(c, "the model was removed while it was being installed"));
+            }
             st.embedder = Some(m.id.clone());
             st.enabled = true;
             Ok(true)
@@ -679,6 +680,10 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // deleted under the lock, so that a lock that can't be had leaves the model installed
     let (st, _) = update_settings(&dir, |st| {
+        // (another session may have removed it while this waited)
+        if !home.join("face-model.json").is_file() {
+            return Err(bad(C, "that model is not installed"));
+        }
         std::fs::remove_dir_all(&home).map_err(|e| fail("could not remove the model", e))?;
         if st.embedder.as_deref() != Some(id) {
             return Ok(false);

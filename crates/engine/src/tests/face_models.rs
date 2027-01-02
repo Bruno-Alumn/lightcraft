@@ -734,31 +734,38 @@ fn concurrent_settings_write_waits_for_lock_and_preserves_other_fields() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A model another session removes while the choice waits for the lock can't be chosen.
+/// A model another session removes while this one waits for the lock can't be chosen, switched on by its own install, or
+/// removed again.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_model_removed_while_its_choice_waits_is_not_chosen() {
     let d = temp("select-removed");
     let mut s = session(&d);
-    let r = s.execute("faces.models.install", &json!({"path": model_file(&d, "Mine.onnx", 64), "acknowledged": true})).unwrap();
-    let id = r["installed"]["id"].as_str().unwrap().to_string();
+    let file = model_file(&d, "Mine.onnx", 64);
+    let install = json!({"path": file, "acknowledged": true});
     let models = d.join("models");
-    let lock = std::fs::OpenOptions::new().read(true).write(true).open(models.join("settings.json.lock")).unwrap();
-    lock.lock().unwrap();
+    for command in ["faces.models.select", "faces.models.install", "faces.models.remove"] {
+        let r = s.execute("faces.models.install", &install).unwrap();
+        let id = r["installed"]["id"].as_str().unwrap().to_string();
+        let lock = std::fs::OpenOptions::new().read(true).write(true).open(models.join("settings.json.lock")).unwrap();
+        lock.lock().unwrap();
 
-    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
-    let (worker_dir, chosen) = (d.clone(), id.clone());
-    let worker = std::thread::spawn(move || {
-        crate::cmd::face_models::LOCK_WAIT.set(Some(waiting_tx));
-        session(&worker_dir).execute("faces.models.select", &json!({"id": chosen})).is_err()
-    });
-    waiting_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("faces.models.select should find settings.json.lock held");
-    std::fs::remove_dir_all(models.join(&id)).unwrap();
-    std::fs::write(models.join("settings.json"), br#"{"cpuOnly":true}"#).unwrap();
-    drop(lock);
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let params = if command == "faces.models.install" { install.clone() } else { json!({"id": id}) };
+        let worker_dir = d.clone();
+        let worker = std::thread::spawn(move || {
+            crate::cmd::face_models::LOCK_WAIT.set(Some(waiting_tx));
+            session(&worker_dir).execute(command, &params).err().map(|e| e.to_string())
+        });
+        waiting_rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap_or_else(|_| panic!("{command} should find settings.json.lock held"));
+        std::fs::remove_dir_all(models.join(&id)).unwrap();
+        std::fs::write(models.join("settings.json"), br#"{"cpuOnly":true}"#).unwrap();
+        drop(lock);
 
-    assert!(worker.join().unwrap(), "the choice is refused");
-    assert!(settings_of(&d)["embedder"].is_null(), "the removed model is not chosen");
+        let refused = worker.join().unwrap().unwrap_or_else(|| panic!("{command} is refused"));
+        assert!(!refused.contains("could not"), "{command}: {refused}");
+        assert!(settings_of(&d)["embedder"].is_null(), "{command}: the removed model is not chosen");
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 
