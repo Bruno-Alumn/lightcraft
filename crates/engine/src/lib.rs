@@ -1938,9 +1938,13 @@ impl Session {
 
     /// A committed edit (or a redone one) of the photo a drag is previewing comes after the drag's snapshot: what
     /// it leaves is where the interaction comes back to, and the drag's own previews from then on are drawn on top
-    /// of it (CodeRabbit #4750). `changed` is the op that was applied.
-    fn follow_edit_in_interaction(&mut self, changed: &Op) {
-        if let Some(id) = self.interaction.as_ref().filter(|i| sets_develop(changed, i.photo)).map(|i| i.photo) {
+    /// of it (CodeRabbit #4750). `changed` is the op that was applied. `redone`: it is a step done again, which can put
+    /// the photo's record in place of the one the drag previews on (a repair of its kind) without setting its settings.
+    /// A commit that does this keeps the drag's preview instead ([`Session::commit_keeping_wb_in_a_drag`]).
+    fn follow_edit_in_interaction(&mut self, changed: &Op, redone: bool) {
+        if let Some(id) =
+            self.interaction.as_ref().filter(|i| sets_develop(changed, i.photo) || (redone && replaces_photo(changed, i.photo))).map(|i| i.photo)
+        {
             let after = self.develop_of(id);
             let edited = self.catalog.photo(id).and_then(|photo| photo.edited.clone());
             if let (Some(after), Some(i)) = (after, self.interaction.as_mut()) {
@@ -1995,7 +1999,7 @@ impl Session {
         };
         self.follow_copied_file(copied);
         let adopted = self.displaced_masks(if failure.is_some() { &inv } else { &fwd });
-        self.follow_edit_in_interaction(if failure.is_some() { &inv } else { &fwd });
+        self.follow_edit_in_interaction(if failure.is_some() { &inv } else { &fwd }, false);
         let album_selection = if failure.is_none() { self.follow_album_change(album_order, None) } else { None };
         self.pending_log.push(fwd);
         forget_mask_marks(&mut self.undo, adopted);
@@ -2939,7 +2943,7 @@ impl Session {
         let sort = self.put_back_sort(e.sort);
         // (a drag still open takes the redone edit as its start, as a committed one: its end must not put the
         // white balance from before the redo back)
-        self.follow_edit_in_interaction(&e.op);
+        self.follow_edit_in_interaction(&e.op, true);
         self.show_undone(&e.op);
         self.reconcile_view();
         self.forget_stale_subject_requests();

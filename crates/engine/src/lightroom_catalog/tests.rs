@@ -3361,6 +3361,43 @@ fn a_kind_repair_does_not_end_a_drag_on_the_photo() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Redo of a kind repair puts the photo's record in place of the one a white balance drag previews on, without setting
+/// its settings: the drag takes the record as its start, and letting go does not commit the white balance it asked for
+/// before the redo.
+#[test]
+fn redoing_a_kind_repair_in_a_drag_does_not_commit_the_requested_white_balance() {
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-video-redo-drag-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("videos.lrcat");
+    let mut tables = photo_tables((dir.to_str().unwrap(), ""));
+    tables[2].2[2] = SqlValue::Text("clip.MOV".into());
+    tables[3].2[3] = SqlValue::Text("VIDEO".into());
+    std::fs::write(&path, native_catalog(&tables)).unwrap();
+    let mut s = crate::Session::new();
+    let id = s.catalog.alloc_photo_id();
+    let photo =
+        Photo::new(id, Source::File { path: dir.join("Photos/clip.MOV").to_string_lossy().into() }, "clip.MOV", "VIDEO", 1920, 1080, "before");
+    s.commit("Previous import", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let mut own = (*s.develop_of(id).unwrap()).clone();
+    own.light.exposure = 0.75;
+    s.set_develop(id, own, "Personal edit").unwrap();
+    let own = s.develop_of(id).unwrap();
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("library.importLightroom", &json!({"path": path})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().kind, lightcraft_catalog::MediaKind::Video, "the kind was repaired");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.begin_interaction("White Balance").unwrap();
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.wb.mode = lightcraft_develop::WbMode::Tungsten;
+    d.wb.temp = 3200.0;
+    s.set_develop(id, d, "White Balance").unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().kind, lightcraft_catalog::MediaKind::Video, "the repair was done again");
+    s.end_interaction().unwrap();
+    assert_eq!(s.develop_of(id).unwrap(), own, "the white balance asked for before the redo is not committed");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 #[cfg(any(target_os = "linux", windows))]
 fn catalog_import_finds_the_wal_for_a_non_unicode_filename() {
