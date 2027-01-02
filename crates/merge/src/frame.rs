@@ -65,6 +65,15 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// The as-shot white balance as gains of the camera's channels: the vendor's multipliers, else what camera colour
+    /// stores as `AsShotNeutral` (a DNG).
+    pub(crate) fn as_shot_gains(&self) -> Option<[f32; 3]> {
+        self.wb_multipliers.or_else(|| match &self.color {
+            FrameColor::Camera(c) => c.as_shot_neutral.map(|n| n.map(|v| (1.0 / v) as f32)),
+            FrameColor::Linear { .. } => None,
+        })
+    }
+
     /// A frame from linear pixels in the develop working space (linear Rec.2020), e.g. a rendered
     /// procedural scene. `exposure` as in [`Frame::exposure`].
     pub fn from_linear_rec2020(image: Rgb32f, exposure: Option<f64>) -> Frame {
@@ -440,6 +449,20 @@ mod tests {
         let mixed = [None, Some([2.0, 1.0, 1.6]), Some([f32::NAN, 1.0, 1.0]), Some([2.2, 1.0, 1.4]), Some([0.0, 0.0, 0.0])];
         assert!(close(consensus(&mixed).unwrap(), [2.1, 1.0, 1.5]), "{:?}", consensus(&mixed));
         assert_eq!(consensus(&[None, Some([2.0, 1.0, 1.6]), None]), Some([2.0, 1.0, 1.6]));
+    }
+
+    #[test]
+    fn a_dng_weighs_its_channels_by_its_as_shot_neutral() {
+        let dng = |neutral| {
+            let color = FrameColor::Camera(Box::new(ColorData { as_shot_neutral: neutral, ..Default::default() }));
+            Frame { color, ..Frame::from_linear_rec2020(Rgb32f::new(2, 2), None) }
+        };
+        let infrared = dng(Some([2.5, 1.0, 0.4]));
+        let vendor = Frame { wb_multipliers: Some([0.4, 1.0, 2.5]), ..dng(None) };
+        let weights = |f: &Frame| crate::align::wb_luma_weights(f.as_shot_gains());
+        assert_eq!(weights(&infrared), weights(&vendor));
+        assert_ne!(weights(&infrared), weights(&dng(None)));
+        assert_eq!(weights(&dng(Some([0.0, 1.0, 0.4]))), weights(&dng(None)), "no gains at all");
     }
 
     #[test]

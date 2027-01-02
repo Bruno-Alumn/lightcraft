@@ -98,48 +98,28 @@ pub(crate) fn work_image_weighted(img: &Rgb32f, gain: f32, max_edge: usize, weig
 }
 
 /// Median luminance of the (unsaturated, non-black) pixels: a brightness estimate for frames
-/// without EXIF. Falls back to all finite pixels when more than 80 % are filtered out (e.g. when a
-/// single channel clips across most of an infrared frame).
+/// without EXIF.
 pub fn median_luma(img: &Rgb32f, clip: f32) -> f32 {
-    median_luma_inner(img, clip, LUMA_WEIGHTS, true)
-}
-
-/// [`median_luma`] using explicit channel `weights`, treating a pixel as clipped only when its
-/// weighted luminance reaches `clip * 0.98` (with the same > 80 % fallback).
-pub(crate) fn median_luma_weighted(img: &Rgb32f, clip: f32, weights: [f32; 3]) -> f32 {
-    median_luma_inner(img, clip, weights, false)
-}
-
-fn median_luma_inner(img: &Rgb32f, clip: f32, weights: [f32; 3], check_all_channels: bool) -> f32 {
-    let fallback = if clip.is_finite() && clip > 0.0 { clip } else { 1.0 }.max(1e-6);
     let step = (img.data.len() / 100_000).max(1);
-    let threshold = clip * 0.98;
-    let mut total = 0usize;
-    let mut unclipped: Vec<f32> = Vec::new();
-    for p in img.data.iter().step_by(step) {
-        let y = luma_weighted(*p, weights);
-        if !y.is_finite() {
-            continue;
-        }
-        total += 1;
-        let below = if check_all_channels { p[0].max(p[1]).max(p[2]) < threshold } else { y < threshold };
-        if below {
-            unclipped.push(y);
-        }
-    }
-    if total == 0 {
-        return fallback;
-    }
-    let mut v = if unclipped.len().saturating_mul(5) >= total {
-        unclipped
-    } else {
-        img.data.iter().step_by(step).map(|c| luma_weighted(*c, weights)).filter(|y| y.is_finite()).collect()
-    };
+    let mut v: Vec<f32> = img.data.iter().step_by(step).filter(|p| p[0].max(p[1]).max(p[2]) < clip * 0.98).map(|c| luma(*c)).collect();
     if v.is_empty() {
-        return fallback;
+        return clip;
     }
     v.sort_by(|a, b| a.total_cmp(b));
-    v.get(v.len() / 2).copied().unwrap_or(fallback).max(1e-6)
+    v[v.len() / 2].max(1e-6)
+}
+
+/// The brightness a panorama frame is registered at: its median luminance by `weights`, without the pixels whose
+/// weighted luminance is clipped, unless those are more than 80 % of the frame. Not an estimate of its exposure: an HDR
+/// merge compares frames by [`median_luma`], which never counts a clipped pixel.
+pub(crate) fn median_luma_weighted(img: &Rgb32f, clip: f32, weights: [f32; 3]) -> f32 {
+    let fallback = if clip.is_finite() && clip > 0.0 { clip } else { 1.0 }.max(1e-6);
+    let step = (img.data.len() / 100_000).max(1);
+    let mut all: Vec<f32> = img.data.iter().step_by(step).map(|c| luma_weighted(*c, weights)).filter(|y| y.is_finite()).collect();
+    all.sort_by(|a, b| a.total_cmp(b));
+    let unclipped = all.partition_point(|y| *y < clip * 0.98);
+    let counted = if unclipped * 5 >= all.len() { unclipped } else { all.len() };
+    all.get(counted / 2).copied().unwrap_or(fallback).max(1e-6)
 }
 
 #[derive(Clone, Debug)]
@@ -225,8 +205,10 @@ mod tests {
     fn median_luma_falls_back_when_one_channel_clips_most_of_the_frame() {
         // 85 % of pixels clip Red at 1.0 while Green/Blue hold midtone detail; 15 % are dark shadows.
         let img = Rgb32f::from_fn(100, 100, |x, _| if x < 15 { [0.02, 0.015, 0.01] } else { [1.0, 0.2, 0.1] });
-        let med = median_luma(&img, 1.0);
+        let med = median_luma_weighted(&img, 1.0, LUMA_WEIGHTS);
         assert!(med > 0.25, "fallback median should reflect the frame, not only the 15 % dark shadows: {med}");
+        let white = Rgb32f::from_fn(100, 100, |x, _| if x < 15 { [0.02; 3] } else { [1.0; 3] });
+        assert_eq!(median_luma_weighted(&white, 1.0, LUMA_WEIGHTS), 1.0, "mostly clipped: every pixel counts");
         assert_eq!(wb_luma_weights(None), LUMA_WEIGHTS);
         assert_eq!(wb_luma_weights(Some([2.0, 1.0, 1.5])), LUMA_WEIGHTS, "an ordinary white balance changes nothing");
         let ir = wb_luma_weights(Some([0.4, 1.0, 2.5]));

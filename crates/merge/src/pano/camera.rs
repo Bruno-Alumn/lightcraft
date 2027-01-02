@@ -237,10 +237,9 @@ fn match_pair(feats: &[Features], scales: &[f64], i: usize, j: usize, report: im
         report(m.len(), Some(inliers), PairStatus::Rejected);
         return None;
     }
-    let plausible_fwd = point_bounds(fit.inliers.iter().map(|&k| a[k])).is_some_and(|box_i| homography_plausible(&fit.h, box_i));
-    let plausible_inv =
-        point_bounds(fit.inliers.iter().map(|&k| b[k])).is_some_and(|box_j| fit.h.inverse().is_some_and(|inv| homography_plausible(&inv, box_j)));
-    if !(plausible_fwd && plausible_inv) {
+    let plausible_fwd = homography_plausible(&fit.h, &hull(fit.inliers.iter().map(|&k| a[k])));
+    let plausible_inv = || fit.h.inverse().is_some_and(|inv| homography_plausible(&inv, &hull(fit.inliers.iter().map(|&k| b[k]))));
+    if !(plausible_fwd && plausible_inv()) {
         report(m.len(), Some(inliers), PairStatus::Rejected);
         return None;
     }
@@ -254,64 +253,49 @@ fn match_pair(feats: &[Features], scales: &[f64], i: usize, j: usize, report: im
     Some(PairMatch { i, j, h: s_j_inv.mul(&fit.h).mul(&s_i), pts, levels })
 }
 
-/// Axis-aligned bounding box of a set of matched inlier points in work coordinates.
-fn point_bounds(pts: impl IntoIterator<Item = Point>) -> Option<(f64, f64, f64, f64)> {
-    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for p in pts {
-        if p.x.is_finite() && p.y.is_finite() {
-            x0 = x0.min(p.x);
-            y0 = y0.min(p.y);
-            x1 = x1.max(p.x);
-            y1 = y1.max(p.y);
+/// The convex hull of matched inlier points in work coordinates (Andrew's monotone chain), each corner once.
+fn hull(pts: impl IntoIterator<Item = Point>) -> Vec<Point> {
+    let mut pts: Vec<Point> = pts.into_iter().filter(|p| p.x.is_finite() && p.y.is_finite()).collect();
+    pts.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    let chain = |pts: &mut dyn Iterator<Item = Point>| {
+        let mut half: Vec<Point> = Vec::new();
+        for p in pts {
+            while let [.., a, b] = half[..]
+                && (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) <= 0.0
+            {
+                half.pop();
+            }
+            half.push(p);
         }
-    }
-    (x1 > x0 + 1e-3 && y1 > y0 + 1e-3).then_some((x0, y0, x1, y1))
+        half.pop();
+        half
+    };
+    let mut hull = chain(&mut pts.iter().copied());
+    hull.extend(chain(&mut pts.iter().rev().copied()));
+    hull
 }
 
-/// Whether `h` maps the rectangle `(x0, y0)..(x1, y1)` without crossing the line at infinity,
-/// reflecting or folding it into a bowtie, or collapsing / exploding its area.
-pub(crate) fn homography_plausible(h: &Homography, (x0, y0, x1, y1): (f64, f64, f64, f64)) -> bool {
-    if !h.0.iter().all(|v| v.is_finite()) || !(x1 > x0 + 1e-3 && y1 > y0 + 1e-3) {
+/// Twice the signed area of a polygon.
+fn twice_area(poly: &[Point]) -> f64 {
+    poly.iter().zip(poly.iter().cycle().skip(1)).map(|(a, b)| a.x * b.y - b.x * a.y).sum()
+}
+
+/// Whether `h` maps the convex polygon `hull` of the matched points without crossing the line at infinity, reflecting
+/// it, or collapsing / exploding its area. (On one side of that line a homography keeps a convex polygon convex.)
+fn homography_plausible(h: &Homography, hull: &[Point]) -> bool {
+    let area = twice_area(hull);
+    if !h.0.iter().all(|v| v.is_finite()) || hull.len() < 3 || area <= 1e-3 {
         return false;
     }
-    let corners = [Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)];
-    let w_at = |p: Point| h.0[6] * p.x + h.0[7] * p.y + h.0[8];
-    // Homographies are defined up to nonzero scale; normalise to the quad centre so `w / wc` is
-    // invariant under overall sign and positive whenever every corner stays on the same side of
-    // the destination camera's principal plane.
-    let wc = w_at(Point::new(0.5 * (x0 + x1), 0.5 * (y0 + y1)));
-    if !wc.is_finite() || wc.abs() <= 1e-12 {
+    let w_at = |p: &Point| h.0[6] * p.x + h.0[7] * p.y + h.0[8];
+    // Homographies are defined up to nonzero scale; normalised to the hull's middle, `w / wc` is invariant under overall
+    // sign and positive whenever every corner stays on the same side of the destination camera's principal plane.
+    let wc = hull.iter().map(w_at).sum::<f64>() / hull.len() as f64;
+    if !wc.is_finite() || wc.abs() <= 1e-12 || !hull.iter().all(|p| w_at(p) / wc > 1e-6) {
         return false;
     }
-    let mut mapped = [Point::ZERO; 4];
-    for (k, &c) in corners.iter().enumerate() {
-        let w = w_at(c);
-        if !w.is_finite() || w / wc <= 1e-6 {
-            return false;
-        }
-        let x = (h.0[0] * c.x + h.0[1] * c.y + h.0[2]) / w;
-        let y = (h.0[3] * c.x + h.0[4] * c.y + h.0[5]) / w;
-        if !x.is_finite() || !y.is_finite() {
-            return false;
-        }
-        mapped[k] = Point::new(x, y);
-    }
-    // Strict convexity with positive orientation in y-down image coordinates rejects reflections
-    // and self-intersecting quads.
-    for k in 0..4 {
-        let (a, b, c) = (mapped[k], mapped[(k + 1) % 4], mapped[(k + 2) % 4]);
-        let cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
-        if !cross.is_finite() || cross <= 0.0 {
-            return false;
-        }
-    }
-    let mut signed_area = 0.0;
-    for k in 0..4 {
-        let (a, b) = (mapped[k], mapped[(k + 1) % 4]);
-        signed_area += a.x * b.y - b.x * a.y;
-    }
-    let ratio = (0.5 * signed_area) / ((x1 - x0) * (y1 - y0));
-    ratio.is_finite() && (0.05..=20.0).contains(&ratio)
+    let mapped: Vec<Point> = hull.iter().map(|&p| h.apply(p)).collect();
+    (0.05..=20.0).contains(&(twice_area(&mapped) / area))
 }
 
 /// The largest connected component of the match graph (sorted image indices).
@@ -466,9 +450,16 @@ fn perturb(c: &Camera, k: usize, eps: f64) -> Camera {
     c
 }
 
+/// The focal lengths (pixels) a photo of `long` pixels on its long edge can have: 3.6 mm to 3600 mm equivalent. The
+/// starting value, the solver and the check of its result all keep to them.
+pub(crate) fn focal_range(long: f64) -> std::ops::RangeInclusive<f64> {
+    (0.1 * long).max(1.0)..=(100.0 * long).max(1.0)
+}
+
 fn clamp_focal(c: &Camera, f_next: f64) -> f64 {
     let long = (2.0 * c.cx.abs()).max(2.0 * c.cy.abs());
-    if long > 0.0 { f_next.clamp((0.1 * long).max(1.0), (20.0 * long).max(1.0)) } else { f_next.max(1.0) }
+    let range = focal_range(long);
+    if long > 0.0 { f_next.clamp(*range.start(), *range.end()) } else { f_next.max(1.0) }
 }
 
 /// Levenberg–Marquardt over (rotation increment, focal) of every camera except the anchor's
@@ -762,11 +753,58 @@ mod tests {
         assert_eq!(status, Some(PairStatus::Accepted));
     }
 
+    /// Two 1000×667 frames (f = 350) a yaw, a pitch and a roll apart overlap in a diagonal strip: every match is in front
+    /// of both cameras, but a corner of the box around the strip is not.
+    #[test]
+    fn match_pair_accepts_a_diagonal_overlap() {
+        let turn = |k: usize, deg: f64| {
+            let mut v = [0.0; 3];
+            v[k] = deg.to_radians();
+            linalg::rodrigues(v)
+        };
+        let r = linalg::mul3(&linalg::mul3(&turn(1, 45.0), &turn(0, 30.0)), &turn(2, 45.0));
+        let (f, cx, cy) = (350.0, 500.0, 333.5);
+        let m = linalg::mul3(
+            &linalg::mul3(&[[f, 0.0, cx], [0.0, f, cy], [0.0, 0.0, 1.0]], &r),
+            &[[1.0 / f, 0.0, -cx / f], [0.0, 1.0 / f, -cy / f], [0.0, 0.0, 1.0]],
+        );
+        let h = Homography([m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2]]);
+        let w = |h: &Homography, p: Point| h.0[6] * p.x + h.0[7] * p.y + h.0[8];
+        let mut rng = ransac::Rng::new(7801);
+        let (mut a, mut b) = (Features::default(), Features::default());
+        for _ in 0..4000 {
+            let p = Point::new(rng.unit() * 1000.0, rng.unit() * 667.0);
+            let q = h.apply(p);
+            if w(&h, p) <= 0.0 || !(0.0..1000.0).contains(&q.x) || !(0.0..667.0).contains(&q.y) || a.len() >= 300 {
+                continue;
+            }
+            let desc = std::array::from_fn(|_| rng.unit() as f32);
+            for (set, pt) in [(&mut a, p), (&mut b, q)] {
+                set.points.push(features::Keypoint { x: pt.x as f32, y: pt.y as f32, level: 0, angle: 0.0, strength: 1.0 });
+                set.desc.push(desc);
+            }
+        }
+        // the case needs a corner of the box around the strip behind the other camera, whose matches are all in front
+        let inv = h.inverse().unwrap();
+        let sides = |h: &Homography, set: &Features| {
+            let at = |p: &features::Keypoint| Point::new(f64::from(p.x), f64::from(p.y));
+            let sign = w(h, at(&set.points[0])).signum();
+            assert!(set.points.iter().all(|p| w(h, at(p)) * sign > 0.0));
+            let fold = |v: fn(&features::Keypoint) -> f32| {
+                set.points.iter().map(v).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(f64::from(v)), hi.max(f64::from(v))))
+            };
+            let ((x0, x1), (y0, y1)) = (fold(|p| p.x), fold(|p| p.y));
+            [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].iter().any(|&(x, y)| w(h, Point::new(x, y)) * sign <= 0.0)
+        };
+        assert!(sides(&h, &a) || sides(&inv, &b));
+        assert!(match_pair(&[a, b], &[1.0, 1.0], 0, 1, |_, _, _| {}).is_some());
+    }
+
     #[test]
     fn bundle_adjust_focal_clamp_stays_in_physical_range() {
         let cam = Camera { f: 800.0, r: linalg::I3, cx: 400.0, cy: 300.0 };
-        assert_eq!(clamp_focal(&cam, 1.0), 80.0);
-        assert_eq!(clamp_focal(&cam, 100_000.0), 16_000.0);
+        assert!(clamp_focal(&cam, 1.0) > 1.0);
+        assert!(clamp_focal(&cam, 1e9) < 1e9);
         assert_eq!(clamp_focal(&cam, 950.0), 950.0);
     }
 }

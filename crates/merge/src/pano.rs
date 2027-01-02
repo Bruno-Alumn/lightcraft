@@ -101,25 +101,42 @@ pub struct PanoResult {
     pub baseline_exposure: f64,
 }
 
-/// Shortest arc length (radians, in `0..=2π`) on S¹ covering finite `angles` (each in `[-π, π]`).
-fn circular_span(angles: &mut Vec<f64>) -> f64 {
+/// The shortest arc (its start, its length in `0..=2π`) on S¹ covering finite `angles` (each in `[-π, π]`).
+fn circular_arc(angles: &mut Vec<f64>) -> Option<(f64, f64)> {
     angles.retain(|v| v.is_finite());
     angles.sort_by(f64::total_cmp);
-    let (Some(&first), Some(&last)) = (angles.first(), angles.last()) else { return 0.0 };
+    let (&first, &last) = (angles.first()?, angles.last()?);
     let tau = std::f64::consts::TAU;
-    let mut max_gap = (first + tau) - last;
+    let (mut start, mut max_gap) = (first, (first + tau) - last);
     for w in angles.windows(2) {
-        max_gap = max_gap.max(w[1] - w[0]);
+        if w[1] - w[0] > max_gap {
+            (start, max_gap) = (w[1], w[1] - w[0]);
+        }
+    }
+    Some((start, (tau - max_gap).clamp(0.0, tau)))
+}
+
+/// The length of the shortest arc that covers all of `arcs` ([`circular_arc`]).
+fn covering_span(arcs: &mut [(f64, f64)]) -> f64 {
+    let tau = std::f64::consts::TAU;
+    arcs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // how far the arcs reach, from the turn before
+    let Some(mut reach) = arcs.iter().map(|(start, len)| start + len - tau).max_by(f64::total_cmp) else { return 0.0 };
+    let mut max_gap = 0f64;
+    for &(start, len) in arcs.iter() {
+        max_gap = max_gap.max(start - reach);
+        reach = reach.max(start + len);
     }
     (tau - max_gap).clamp(0.0, tau)
 }
 
 /// Field of view (degrees) of the cameras' union, measured in the spherical projection.
 fn fov(frames: &[Frame], cams: &[Option<Camera>]) -> (f64, f64) {
-    let mut thetas = Vec::new();
+    let mut arcs = Vec::new();
     let (mut pmin, mut pmax) = (f64::INFINITY, f64::NEG_INFINITY);
     for (f, c) in frames.iter().zip(cams) {
         let Some(c) = c else { continue };
+        let mut thetas = Vec::new();
         for (x, y) in border(f.width(), f.height(), 16) {
             if let Some((t, p)) = Projection::Spherical.forward(c.ray(x, y), 1.0)
                 && t.is_finite()
@@ -130,11 +147,12 @@ fn fov(frames: &[Frame], cams: &[Option<Camera>]) -> (f64, f64) {
                 pmax = pmax.max(p);
             }
         }
+        arcs.extend(circular_arc(&mut thetas));
     }
-    if thetas.is_empty() {
+    if arcs.is_empty() {
         return (0.0, 0.0);
     }
-    (circular_span(&mut thetas).to_degrees(), (pmax - pmin).to_degrees())
+    (covering_span(&mut arcs).to_degrees(), (pmax - pmin).to_degrees())
 }
 
 /// Points along an image's border.
@@ -249,7 +267,7 @@ fn register_impl(frames: &[Frame], progress: &Progress, report_pairs: bool) -> R
     let work: Vec<(crate::features::Features, f64)> = frames
         .par_iter()
         .map(|f| {
-            let weights = crate::align::wb_luma_weights(f.wb_multipliers);
+            let weights = crate::align::wb_luma_weights(f.as_shot_gains());
             let med = crate::align::median_luma_weighted(&f.image, f.clip, weights);
             let (p, s) = crate::align::work_image_weighted(&f.image, 0.18 / med.max(1e-6), 1000, weights);
             (crate::features::detect(&p, 1200), s)
@@ -310,7 +328,7 @@ fn validate_registration(sizes: &[(usize, usize)], cams: &[Option<Camera>], rms:
     let cameras_sane = posed.iter().all(|&i| {
         let Some(c) = cams[i] else { return false };
         let long_i = sizes[i].0.max(sizes[i].1) as f64;
-        let f_ok = c.f.is_finite() && c.f > 0.0 && (long_i <= 0.0 || (0.05 * long_i..=25.0 * long_i).contains(&c.f));
+        let f_ok = c.f.is_finite() && c.f > 0.0 && (long_i <= 0.0 || camera::focal_range(long_i).contains(&c.f));
         let r_ok = c.r.iter().flatten().all(|v| v.is_finite()) && (linalg::det3(&c.r) - 1.0).abs() < 1e-2;
         f_ok && r_ok
     });
@@ -320,10 +338,10 @@ fn validate_registration(sizes: &[(usize, usize)], cams: &[Option<Camera>], rms:
     Ok(())
 }
 
-/// A frame's focal length in pixels, from EXIF's 35 mm equivalent.
+/// A frame's focal length in pixels, from EXIF's 35 mm equivalent, when a photo can have it ([`camera::focal_range`]).
 fn exif_focal(frame: &Frame) -> Option<f64> {
     let long = frame.width().max(frame.height()) as f64;
-    frame.metadata.focal_length_35mm.filter(|v| *v > 1.0).map(|f35| f35 / 36.0 * long)
+    frame.metadata.focal_length_35mm.map(|f35| f35 / 36.0 * long).filter(|f| camera::focal_range(long).contains(f))
 }
 
 /// Stitch `frames` (oriented, linear) into a panorama.
@@ -668,6 +686,49 @@ mod tests {
         let centred = [Some(camera_at(w, h, f, -10.0, 0.0)), Some(camera_at(w, h, f, 10.0, 0.0))];
         let (hfov_centred, _) = fov(&frames, &centred);
         assert!((hfov - hfov_centred).abs() < 0.1, "horizontal FOV should be rotation-invariant: {hfov:.2}° vs {hfov_centred:.2}°");
+    }
+
+    #[test]
+    fn overlapping_views_all_around_are_a_full_turn() {
+        let (w, h) = (400, 300);
+        let f = (w as f64 / 2.0) / 30.0f64.to_radians().tan();
+        let frames: Vec<Frame> = (0..7).map(|_| blank_frame(w, h)).collect();
+        let cams: Vec<Option<Camera>> = (0..7).map(|k| Some(camera_at(w, h, f, k as f64 * 50.0 - 150.0, 0.0))).collect();
+        assert!((fov(&frames, &cams).0 - 360.0).abs() < 1e-6, "{:?}", fov(&frames, &cams));
+        let open = fov(&frames[..6], &cams[..6]).0;
+        assert!((open - 310.0).abs() < 1.0, "{open}");
+    }
+
+    /// Two frames of a 1200 mm equivalent lens, 0.7° apart: a focal length of 33 times the long edge is a real one.
+    #[test]
+    fn a_super_telephoto_pair_registers() {
+        let (w, h) = (1000, 667);
+        let mut tele = blank_frame(w, h);
+        tele.metadata.focal_length_35mm = Some(1200.0);
+        let f0 = super::exif_focal(&tele).unwrap();
+        let real = [0.0, 0.7].map(|yaw| camera_at(w, h, f0 * 1.02, yaw, 0.0));
+        // what each camera sees of the same directions
+        let see = |c: &Camera, d: [f64; 3]| {
+            let v = [0, 1, 2].map(|i| (0..3).map(|k| c.r[i][k] * d[k]).sum::<f64>());
+            lightcraft_geom::Point::new(c.f * v[0] / v[2] + c.cx, c.f * v[1] / v[2] + c.cy)
+        };
+        let inside = |p: &lightcraft_geom::Point| (0.0..w as f64).contains(&p.x) && (0.0..h as f64).contains(&p.y);
+        let mut pts = Vec::new();
+        for (x, y) in (0..40).flat_map(|x| (0..27).map(move |y| (x as f64 * 25.0, y as f64 * 25.0))) {
+            let (v, c) = ([(x - real[0].cx) / real[0].f, (y - real[0].cy) / real[0].f, 1.0], &real[0]);
+            let d = [0, 1, 2].map(|k| (0..3).map(|i| c.r[i][k] * v[i]).sum::<f64>());
+            let pair = (see(&real[0], d), see(&real[1], d));
+            pts.extend((inside(&pair.0) && inside(&pair.1)).then_some(pair));
+        }
+        assert!(pts.len() > 100, "{}", pts.len());
+        let (a, b): (Vec<_>, Vec<_>) = pts.iter().copied().unzip();
+        let fit = crate::ransac::ransac(crate::ransac::Model::Homography, &a, &b, 1.0, 50, 1).unwrap();
+        let pairs = [super::camera::PairMatch { i: 0, j: 1, h: fit.h, levels: vec![0; pts.len()], pts }];
+        let sizes = [(w, h); 2];
+        let start = super::camera::initial_cameras(&[0, 1], &sizes, &pairs, f0);
+        let adj = super::camera::bundle_adjust(&start, &pairs, 0, 60);
+        assert!(adj.rms < 1.0, "{} then {}", adj.rms_before, adj.rms);
+        super::validate_registration(&sizes, &adj.cameras, adj.rms).unwrap();
     }
 
     /// Three 16 mm frames side by side, tilted up towards the sky.

@@ -520,3 +520,12 @@ fn a_frame_linearised_through_the_table_gets_the_curves_values() {
         }
     }
 }
+
+/// Two linear frames without EXIF, most of each clipped white: the greys left say how far apart they were exposed.
+#[test]
+fn mostly_white_frames_without_exif_keep_their_exposure_ratio() {
+    let shot = |grey: f32| Frame::from_linear_rec2020(Rgb32f::from_fn(100, 100, |x, _| if x < 15 { [grey; 3] } else { [1.0; 3] }), None);
+    let opts = HdrOptions { align: false, deghost: Deghost::None };
+    let r = merge_hdr(vec![shot(0.02), shot(0.08)], &opts, &no_progress).unwrap();
+    assert!((r.ev[1] - r.ev[0] - 2.0).abs() < 0.05, "{:?}", r.ev);
+}
