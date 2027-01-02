@@ -6,7 +6,9 @@ use super::tone::FitContext;
 use super::{CameraLook, CameraTone, CameraTransform, HsvTable, Mat3, RawImage, Rgb32f, ToneMap, luminance_2020};
 
 /// The look fitted to the file's camera JPEG, and whether that JPEG is black and white ([`monochrome`]).
-/// Standard photos with a black-and-white JPEG skip colour fitting. Infrared photos still try their own fit first.
+/// Standard photos with a black-and-white JPEG try the tone-only fit first, and the colour and partial fits only when that
+/// finds nothing (with a camera profile here, without one in [`monochrome_look`](super::mono::monochrome_look)). Infrared photos
+/// still try their own fit first.
 /// `embedded`: the file's embedded lens correction, whose vignetting the render applies ([`look_proxies`]).
 pub(super) fn fit_preview(
     raw: &RawImage,
@@ -46,16 +48,18 @@ pub(super) fn fit_preview_with(
     // Without a profile, a model with measured spectral matrices gives its partial look their colour (`fit_partial`).
     let measured = if profile.is_none() { measured_colour(raw, transform) } else { None };
     let context = FitContext::new(&sensor, &reference, &clipped, jpeg_space, dro, policy);
-    let fitted = if black_and_white && policy == FitPolicy::StandardPhoto {
-        None
-    } else {
-        fit_look_with(&sensor, &reference, &clipped, colour.clone(), &context, measured)
-    };
-    let tone_only = |colour| {
+    let tone_first = black_and_white && policy == FitPolicy::StandardPhoto;
+    let fitted = if tone_first { None } else { fit_look_with(&sensor, &reference, &clipped, colour.clone(), &context, measured) };
+    let tone_only = |colour: (Mat3, Option<HsvTable>)| {
         let unclipped = without_clipped(&sensor, &clipped);
         let bright = FitContext { grey: true, ..context };
         // a pooled curve is the camera's own: better than a nearly uniform scene's extended one
-        fit_tone_only_with(unclipped.as_ref().unwrap_or(&sensor), &reference, Some(colour), &bright, pooled.is_none())
+        let look = fit_tone_only_with(unclipped.as_ref().unwrap_or(&sensor), &reference, Some(colour.clone()), &bright, pooled.is_none());
+        // the fits a black-and-white JPEG skipped, as the fallback before the pooled curve
+        look.or_else(|| {
+            let context = FitContext::new(&sensor, &reference, &clipped, jpeg_space, dro, policy);
+            tone_first.then(|| fit_look_with(&sensor, &reference, &clipped, Some(colour), &context, None)).flatten()
+        })
     };
     let Some(look) = with_profile_colour(fitted, colour, pooled, tone_only) else { return (None, black_and_white) };
     // the camera's own curve past what this photo's JPEG showed
@@ -108,7 +112,8 @@ pub(super) fn with_pooled_tone(look: CameraLook, profile_matrix: Option<Mat3>, p
 }
 
 /// `fitted`, the photo's own look, or its camera profile's `colour` if the fit was skipped or could not find a look.
-/// The profile's colour takes the JPEG's tone curve when `tone_only` finds one, else the profile's pooled tone curve,
+/// The profile's colour takes the look `tone_only` finds (the JPEG's tone curve; for a black-and-white JPEG, the skipped
+/// fit with the profile's colour when that finds nothing), else the profile's pooled tone curve,
 /// else the default raw one. Dropping the profile there for the neutral fallback left a NIKON D780 frame 3.7 EV under, pushed back
 /// up, at 37% of its properly exposed twin's chroma (88-99% with the profile's colour). Without a profile, `fitted` may be
 /// a partial look in the measured colour.

@@ -4341,6 +4341,57 @@ fn nikon_z5_monochrome_nef_with_jpeg_rounding_gets_tone_curve_and_neutral_chroma
     assert!(mid > ToneMap::new(0.0, 0.0, 0.0).apply(0.25), "brighter than the flat default curve");
 }
 
+/// A black-and-white JPEG of a bright sky and some foliage under a black mask that covers more than half of the frame,
+/// with the foliage rendered as the default curve does and ±1-code rounding in every channel. The tone-only fit has
+/// neither clear midtones nor a mostly shown frame for its narrow attempt: the partial look's second attempt, which
+/// adds the sky's bright pairs, gives the look, as it did before black-and-white JPEGs skipped the partial fit.
+#[test]
+fn a_bright_black_and_white_frame_keeps_its_partial_look_when_the_tone_only_fit_refuses_it() {
+    let (w, h) = (192usize, 128usize);
+    // 2×2 cells (one proxy pixel each): 10% foliage, 55% black, 35% sky
+    let cell = |x: usize, y: usize| (x / 2 + (y / 2) * 7) % 20;
+    let foliage = |x: usize, y: usize| matches!(cell(x, y), 0 | 10);
+    let black = |x: usize, y: usize| matches!(cell(x, y), 1..=9 | 11..=12);
+    let hash = |x: usize, y: usize| ((x / 2 + (y / 2) * 7) * 7919 % 5521) as f32 / 5521.0;
+    let level = |x: usize, y: usize| {
+        if foliage(x, y) {
+            0.15 + 0.40 * hash(x, y)
+        } else if black(x, y) {
+            0.0005
+        } else {
+            0.60 + 0.10 * hash(x, y)
+        }
+    };
+    let (raw, _) = grey_raw_with_jpeg((w, h), level, level, [1.0; 3]);
+    let neutral = ToneMap::new(0.0, 0.0, 0.0);
+    let srgb = |v: f32| if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    let pixels: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            let v = if foliage(x, y) {
+                neutral.apply(level(x, y))
+            } else if black(x, y) {
+                0.0
+            } else {
+                0.91 + 0.04 * hash(x, y)
+            };
+            let c = (srgb(v).clamp(0.0, 1.0) * 255.0).round() as u8;
+            [c.saturating_add(1), c.saturating_sub(1), c]
+        })
+        .collect();
+    let bytes = tiff_with_jpeg((w, h), &pixels);
+    let t = lightcraft_raw::color::camera_transform(&raw, lightcraft_raw::color::as_shot_white_xy(&raw));
+    let (sensor, reference, clipped, jpeg_space) = super::look_fit::look_proxies(&raw, &bytes, &t, None, None).expect("proxies");
+    assert!(monochrome(&reference), "the JPEG is black and white");
+    let bright = FitContext { grey: true, ..FitContext::new(&sensor, &reference, &clipped, jpeg_space, false, FitPolicy::StandardPhoto) };
+    assert!(super::mono::fit_tone_only_with(&sensor, &reference, None, &bright, true).is_none(), "the tone-only fit refuses the frame");
+
+    let look = monochrome_look(&raw, &bytes, &t, None, None).expect("the partial look");
+    assert!(look.matrix == Mat3::IDENTITY, "the colour of the transform is left alone");
+    let sky_level = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0).apply(0.65);
+    assert!(sky_level > 0.85, "the sky is bright as in the camera JPEG: {sky_level}");
+}
+
 /// The look is fitted on the sensor as the render shows it, with the file's embedded vignetting correction: the
 /// camera corrected its JPEG, so a curve fitted to the uncorrected sensor learns that brightening, and the render
 /// then applies it twice (X-S10 RAFs up to 0.3 EV brighter than their camera JPEGs).

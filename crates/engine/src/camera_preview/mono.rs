@@ -1,8 +1,8 @@
 use super::colour::file_local_look;
 use super::look_fit::{look_proxies, with_dro_off_tone, without_clipped};
 use super::pairs::{
-    EDGE_CONTRAST, FitPolicy, MIN_IMPROVEMENT, PARTIAL_MIN_RANK_CORRELATION, Pairs, collect_pairs, displayed, fit_tone_with_shadows, local_contrast,
-    luma, mostly_shown, rank_correlation_ties,
+    EDGE_CONTRAST, FitPolicy, MIN_IMPROVEMENT, PARTIAL_MIN_RANK_CORRELATION, Pairs, collect_pairs, displayed, fit_partial, fit_tone_with_shadows,
+    local_contrast, luma, mostly_shown, rank_correlation_ties,
 };
 use super::proxy::LensGeometry;
 use super::tone::{FitContext, ToneFit, fit_tone, highlights, highlights_hold, keeps, keeps_highlights};
@@ -42,7 +42,8 @@ pub(super) fn monochrome(reference: &Rgb32f) -> bool {
 /// in [`fit_preview`](super::look_fit::fit_preview). Without this fit the photo starts from the spectral matrices or the
 /// neutral fallback with the default tone curve, about 1.3 EV darker and flatter in issue #577.
 /// The look keeps the colour from `transform` (the spectral matrices or the fallback) and adds the tone curve
-/// alone ([`fit_tone_only_with`]). The chroma curve stays neutral. `embedded` is passed through to [`look_proxies`].
+/// alone ([`fit_tone_only_with`]). The chroma curve stays neutral. When that fit refuses the frame, the partial look
+/// ([`fit_partial`]) is the fallback if it leaves that colour as it is. `embedded` is passed through to [`look_proxies`].
 pub(super) fn monochrome_look(
     raw: &RawImage,
     bytes: &[u8],
@@ -61,7 +62,13 @@ pub(super) fn monochrome_look(
     let dro = lightcraft_raw::embedded_preview_dynamic_range_optimized(bytes) == Some(true);
     let unclipped = without_clipped(&sensor, &clipped);
     let bright = FitContext { grey: true, ..FitContext::new(&sensor, &reference, &clipped, jpeg_space, dro, FitPolicy::StandardPhoto) };
-    let look = fit_tone_only_with(unclipped.as_ref().unwrap_or(&sensor), &reference, None, &bright, true)?;
+    let fit_on = unclipped.as_ref().unwrap_or(&sensor);
+    // A frame the tone-only fit refuses (mostly bright overcast sky) gets the partial look the photo had before black-and-white
+    // JPEGs skipped the colour fit, as long as it leaves the colour of `transform` alone.
+    let look = fit_tone_only_with(fit_on, &reference, None, &bright, true).or_else(|| {
+        let context = FitContext::new(&sensor, &reference, &clipped, jpeg_space, dro, FitPolicy::StandardPhoto);
+        fit_partial(fit_on, &reference, &context, None).filter(|look| look.matrix == Mat3::IDENTITY)
+    })?;
     let look = if dro { with_dro_off_tone(look) } else { look };
     if lightcraft_pipeline::profiling() {
         eprintln!(

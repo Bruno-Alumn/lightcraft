@@ -41,8 +41,9 @@ pub(crate) fn file_local_look(format: RawFormat) -> bool {
 /// this photo alone); the model's colour matrices from measured spectral sensitivities (`lightcraft_raw::spectral`);
 /// the neutral fallback. The spectral matrices only stand in for the neutral fallback, so a photo whose JPEG fit is
 /// accepted renders as without them; when used they are written into `raw.color`. A standard photo with a black-and-white
-/// JPEG skips the colour fit and still gives its tone curve: with the camera profile's
-/// colour in [`fit_preview`], else on top of the spectral matrices or the fallback ([`monochrome_look`]). Returns the
+/// JPEG tries its tone curve first, without a colour fit: with the camera profile's
+/// colour in [`fit_preview`], else on top of the spectral matrices or the fallback ([`monochrome_look`]). Only when
+/// that finds no tone curve does it get the colour or partial fit it would have had. Returns the
 /// as-shot white, the camera transform including any accepted JPEG matrix, and the fitted look.
 /// `lens` is the file's own lens-correction warp ([`lens_geometry`], read before the caller removes it from
 /// `OpcodeList3`): the camera applied it to its JPEG, so the sensor proxy is warped the same way before pairing.
