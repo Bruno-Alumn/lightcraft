@@ -3398,6 +3398,51 @@ fn redoing_a_kind_repair_in_a_drag_does_not_commit_the_requested_white_balance()
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Redo of a kind repair in a drag whose previews replaced a mask brings that preview back with its Undo, as a redone
+/// step that sets settings does: the older steps of the photo no longer go back to the masks it holds, so they lose their
+/// in-place mark. A drag of other settings leaves them.
+#[test]
+fn redoing_a_kind_repair_over_a_replaced_mask_in_a_drag_ends_the_marks_of_older_steps() {
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-video-redo-masks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("videos.lrcat");
+    let mut tables = photo_tables((dir.to_str().unwrap(), ""));
+    tables[2].2[2] = SqlValue::Text("clip.MOV".into());
+    tables[3].2[3] = SqlValue::Text("VIDEO".into());
+    std::fs::write(&path, native_catalog(&tables)).unwrap();
+    let older_marked = |replace: bool| {
+        let mut s = crate::Session::new();
+        let id = s.catalog.alloc_photo_id();
+        let photo =
+            Photo::new(id, Source::File { path: dir.join("Photos/clip.MOV").to_string_lossy().into() }, "clip.MOV", "VIDEO", 1920, 1080, "before");
+        s.commit("Previous import", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        s.execute("mask.add", &json!({"kind": "colorRange"})).unwrap();
+        let range = |samples: serde_json::Value| json!({"component": 0, "shape": {"kind": "colorRange", "samples": samples, "refine": 50.0}});
+        s.execute("mask.update", &range(json!([[0.4, 0.1, 0.1]]))).unwrap();
+        s.execute("mask.update", &range(json!([[0.4, 0.1, 0.1], [0.7, -0.1, 0.05]]))).unwrap();
+        assert!(s.undo.last().unwrap().edits_masks_in_place(id));
+        s.execute("library.importLightroom", &json!({"path": path})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().kind, lightcraft_catalog::MediaKind::Video, "the kind was repaired");
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("develop.beginInteraction", &json!({"label": "Edit Mask"})).unwrap();
+        if replace {
+            s.execute("mask.delete", &json!({})).unwrap();
+            s.execute("mask.add", &json!({"kind": "colorRange"})).unwrap();
+        } else {
+            s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+        }
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().kind, lightcraft_catalog::MediaKind::Video, "the repair was done again");
+        let older = s.undo[s.undo.len() - 2].edits_masks_in_place(id);
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        older
+    };
+    assert!(older_marked(false), "an Exposure drag");
+    assert!(!older_marked(true), "a mask made anew in the drag");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 #[cfg(any(target_os = "linux", windows))]
 fn catalog_import_finds_the_wal_for_a_non_unicode_filename() {

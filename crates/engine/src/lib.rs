@@ -1998,7 +1998,7 @@ impl Session {
             Err(e) => return Err(e),
         };
         self.follow_copied_file(copied);
-        let adopted = self.displaced_masks(if failure.is_some() { &inv } else { &fwd });
+        let adopted = self.displaced_masks(if failure.is_some() { &inv } else { &fwd }, false);
         self.follow_edit_in_interaction(if failure.is_some() { &inv } else { &fwd }, false);
         let album_selection = if failure.is_none() { self.follow_album_change(album_order, None) } else { None };
         self.pending_log.push(fwd);
@@ -2781,7 +2781,7 @@ impl Session {
         let mut e = self.undo.pop().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
         let album_order = self.album_removal_order(&e.op);
         let masks_in_place = self.replayed_masks_in_place(e.masks_in_place);
-        let displaced = self.displaced_masks(&e.op);
+        let displaced = self.displaced_masks(&e.op, false);
         let redo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
             Err(err) => {
@@ -2927,7 +2927,7 @@ impl Session {
             return Err(err);
         }
         let masks_in_place = self.replayed_masks_in_place(e.masks_in_place);
-        let displaced = self.displaced_masks(&e.op);
+        let displaced = self.displaced_masks(&e.op, true);
         let undo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
             Err(err) => {
@@ -2987,9 +2987,14 @@ impl Session {
     }
 
     /// The photo whose masks a drag's previews changed, when `op` (a step done, taken back or done again) sets that
-    /// photo's settings over them: what the step's inverse brings back are masks no step of the history made.
-    fn displaced_masks(&self, op: &Op) -> Option<PhotoId> {
-        self.interaction.as_ref().filter(|i| i.masks_changed && sets_develop(op, i.photo)).map(|i| i.photo)
+    /// photo's settings over them: what the step's inverse brings back are masks no step of the history made. `redone`:
+    /// a step done again, which also displaces them when it puts the photo's record in place of the one the drag
+    /// previews on ([`Session::follow_edit_in_interaction`]).
+    fn displaced_masks(&self, op: &Op, redone: bool) -> Option<PhotoId> {
+        self.interaction
+            .as_ref()
+            .filter(|i| i.masks_changed && (sets_develop(op, i.photo) || (redone && replaces_photo(op, i.photo))))
+            .map(|i| i.photo)
     }
 
     /// Puts back the sort an undo or redo step `swap` carries, if the session is still in the one the step left
