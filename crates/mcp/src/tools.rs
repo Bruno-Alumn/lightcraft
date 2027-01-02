@@ -249,8 +249,8 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
             // two objects: one `json!` with every key passes the macro recursion limit
             merged(
                 json!({
-                    "id": {"type": "integer", "description": "One photo to export, when `ids` is left out. It becomes the selected and active photo"},
-                    "ids": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "description": "Photos to export. Left out: the photo `id`; without that too, the selected photos in the grid's order, or the active one when none is selected. An empty list is an error and exports nothing"},
+                    "id": {"type": "integer", "description": "One photo to export, when `ids` is left out. It then becomes the selected and active photo; beside `ids` it must still be a photo id, but the selection is not changed"},
+                    "ids": {"type": "array", "items": {"type": "integer"}, "description": "Photos to export. Left out: the photo `id`; without that too, the selected photos in the grid's order, or the active one when none is selected. An empty list is an error and exports nothing"},
                     "path": {"type": "string"},
                     "dir": {"type": "string"},
                     "preset": {"type": "string", "description": "Export preset id or name"},
@@ -679,8 +679,16 @@ fn activate(b: &mut dyn Backend, args: &Value) -> Result<(), String> {
 
 /// [`activate`] for a tool that can still be refused: a photo that is already the only one selected is not selected
 /// again, as selecting commits an edit in progress and a refused export leaves it open. A state that can't be read
-/// is selected as before.
+/// is selected as before. With `ids` given those photos are the target: `id` must still be a photo id, but nothing is
+/// selected for it (it may name a photo the library doesn't have, and selecting would end an edit for a photo that
+/// isn't exported).
 fn activate_unless_selected(b: &mut dyn Backend, args: &Value) -> Result<(), String> {
+    if args.get("ids").is_some_and(|ids| !ids.is_null()) {
+        if let Some(id) = args.get("id").filter(|id| !id.is_null()) {
+            id.as_u64().ok_or("`id` must be a photo id (a whole number, 0 or more)")?;
+        }
+        return Ok(());
+    }
     if let Some(id) = args.get("id").and_then(Value::as_u64)
         && let Ok(state) = exec(b, "library.state", json!({}))
         && state["selection"]["active"].as_u64() == Some(id)

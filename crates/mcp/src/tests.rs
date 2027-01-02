@@ -463,6 +463,43 @@ fn an_export_of_undone_copies_writes_nothing() {
     assert!(r.is_error && !out.exists(), "{r:?}");
 }
 
+/// Over `tools/call`, where the arguments are checked first: the listed photos are exported and `id` beside them
+/// selects nothing (an unknown one included, as long as it can be a photo's); an empty list gets the tool's own message.
+#[test]
+fn an_export_over_tools_call_follows_its_ids_not_its_id() {
+    let hl = Headless::demo();
+    let ids: Vec<u64> = hl.session.catalog.photos().map(|p| p.id.0).take(2).collect();
+    let mut s = Server::new(Box::new(hl));
+    let call = |s: &mut Server, args: Value| rpc(s, 2, "tools/call", json!({"name": "export", "arguments": args}));
+    let select = call_select(&mut s, ids[0]);
+    assert_eq!(select["result"]["isError"], false, "{select}");
+    let library = |s: &mut Server| rpc(s, 3, "resources/read", json!({"uri": "lightcraft://library"}))["result"].clone();
+    let before = library(&mut s);
+    let base = std::env::temp_dir().join(format!("lc-mcp-export-ids-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let args = |extra: Value| {
+        let mut a = json!({"dir": base.to_string_lossy(), "longEdge": 32, "format": "png"});
+        a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        a
+    };
+    for bad in [json!({"ids": [], "id": ids[1]}), json!({"ids": []}), json!({"ids": [ids[1]], "id": -1})] {
+        let r = call(&mut s, args(bad.clone()));
+        assert_eq!(r["result"]["isError"], true, "{bad}: {r}");
+        assert!(!base.exists(), "{bad}: nothing is written");
+    }
+    let r = call(&mut s, args(json!({"ids": []})));
+    assert!(r["result"]["content"].to_string().contains("`ids` is empty"), "{r}");
+    let r = call(&mut s, args(json!({"ids": [ids[1]], "id": 999_999})));
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    assert_eq!(r["result"]["structuredContent"]["files"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(before, library(&mut s), "the selection stays");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn call_select(s: &mut Server, id: u64) -> Value {
+    rpc(s, 1, "tools/call", json!({"name": "select_photos", "arguments": {"ids": [id]}}))
+}
+
 /// An `id` that can't be a photo's exports nothing: not the selected photo in its place.
 #[test]
 fn an_export_of_an_invalid_id_writes_nothing() {

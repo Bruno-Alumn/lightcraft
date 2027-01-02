@@ -364,7 +364,8 @@ image and its sidecar the same path.
 
 `get_develop {id}` and `render_photo {id}` use that photo without changing the selection.
 `set_develop`, `crop` and `export` with a supplied photo `id` end the current edit interaction,
-replace the selection with that one photo and make it active. Without `id`,
+replace the selection with that one photo and make it active; `export` does not when `ids` is given too:
+`ids` names the photos, `id` must still be a photo id, and the selection is left as it was. Without `id`,
 `get_develop`, `set_develop` and `crop` use the active photo; `render_photo` also falls back to the first
 selected photo, and `export` uses the selection for batch export, as above. An `id` that can't be a
 photo's (-1, a string, a fraction) is an error in `render_photo` and `render_preview` too: nothing is

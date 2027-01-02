@@ -502,12 +502,16 @@ mod tests {
         h.call("engine.execute", json!({"command": "develop.beginInteraction", "params": {"label": "Exposure"}})).unwrap();
         h.call("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 1}})).unwrap();
         let path = std::env::temp_dir().join(format!("lc-mcp-export-refused-{}.png", std::process::id()));
-        // one file for two photos: refused before anything is prepared
-        let args = json!({"id": ids[0], "ids": ids, "path": path.to_string_lossy()});
+        // a quality no format has: refused before anything is prepared
+        let args = json!({"id": ids[0], "quality": 101, "path": path.to_string_lossy()});
         assert!(crate::call_tool(&mut h, "export", &args).is_error);
         assert!(h.session.interaction_serial().is_some(), "the drag is still open");
+        // with `ids` given, `id` selects nothing: the drag stays open whichever photo `id` is
+        let listed = json!({"id": ids[1], "ids": ids, "path": path.to_string_lossy()});
+        assert!(crate::call_tool(&mut h, "export", &listed).is_error);
+        assert!(h.session.interaction_serial().is_some(), "an `id` beside `ids` selects nothing");
         // another photo is selected first, which ends the drag
-        let other = json!({"id": ids[1], "ids": ids, "path": path.to_string_lossy()});
+        let other = json!({"id": ids[1], "quality": 101, "path": path.to_string_lossy()});
         assert!(crate::call_tool(&mut h, "export", &other).is_error);
         assert!(h.session.interaction_serial().is_none(), "moving to another photo commits it");
     }
