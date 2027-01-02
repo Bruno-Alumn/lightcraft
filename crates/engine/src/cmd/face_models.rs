@@ -609,7 +609,7 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
         };
     }
     // Refuse an unrecognized `.removing-<id>` collision before changing settings.
-    super::ensure_model_removal_slot(&home).map_err(|e| fail("could not remove the model", e))?;
+    super::ensure_model_removal_slot(&home, "face-model.json").map_err(|e| fail("could not remove the model", e))?;
     // only a folder that is a model (it has a manifest) is ever deleted, and what is left of one
     if !home.join("face-model.json").is_file() && !super::model_removal_pending(&home) {
         return Err(bad(C, "that model is not installed"));
@@ -618,7 +618,12 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let mut st = read_settings(&dir);
     if st.embedder.as_deref() == Some(id) {
         // another installed recogniser takes over, so recognition keeps working; with none left nothing is chosen
-        st.embedder = installed_models(&dir).into_iter().find(|i| i.manifest.id != id && i.manifest.role == Role::Embedder).map(|i| i.manifest.id);
+        // (one that needs files in the folder being removed would be gone with it)
+        st.embedder = installed_models(&dir)
+            .into_iter()
+            .filter(|i| i.manifest.id != id && i.manifest.role == Role::Embedder)
+            .map(|i| i.manifest.id)
+            .find(|m| super::survives_model_removal(&dir.join(m), &home, "face-model.json"));
         // on with nothing to run is not a state (issue #678)
         st.enabled &= st.embedder.is_some();
         write_settings(&dir, &st)?;

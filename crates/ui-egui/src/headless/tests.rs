@@ -289,6 +289,27 @@ impl Drop for NestedModelBlocker {
     }
 }
 
+/// Give the model manifest at `path` a name of `length` wide characters, the longest its kind allows.
+fn lengthen_name(path: &std::path::Path, length: usize) {
+    let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    manifest["name"] = json!("W".repeat(length));
+    std::fs::write(path, manifest.to_string()).unwrap();
+}
+
+fn assert_inside_settings_page(h: &mut Headless, widget: &str) {
+    let t = Duration::from_secs(10);
+    let mut rect = |id: &str| {
+        let widgets = h.request("ui.widgets", json!({"filter": id}), t);
+        let found = widgets["result"].as_array().and_then(|all| all.iter().find(|w| w["id"] == id)).unwrap_or_else(|| panic!("{id}: {widgets}"));
+        let rect: Vec<f64> = found["rect"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        (rect[0], rect[0] + rect[2])
+    };
+    let (button, page) = (rect(widget), rect("settings:pageRoom"));
+    // the page's own room grows with what overflows it: the limit is the width every Settings page is laid out in
+    let edge = page.0 + 560.0;
+    assert!(button.0 >= page.0 && button.1 <= edge, "{widget} at {button:?} is outside the page, which ends at {edge}");
+}
+
 #[test]
 fn denoise_settings_exposes_incomplete_removal_and_retries_cleanup() {
     use crate::state::Dialog;
@@ -327,6 +348,12 @@ fn denoise_settings_exposes_incomplete_removal_and_retries_cleanup() {
     h.step();
     assert!(!home.exists() && leaving.is_dir() && !leaving.join("model.onnx").exists());
     assert!(h.app.ui.toast.is_some(), "the failed cleanup is reported to the user");
+    lengthen_name(&leaving.join("denoise-model.json"), 80);
+    // (so the pane reads the list again, with that name)
+    h.app.caches.denoise.epoch += 1;
+    h.settle(SETTLE);
+    h.step();
+    assert_inside_settings_page(&mut h, "denoise:retryRemove:stand-in");
     let pending = h.request("ui.widgets", json!({"filter": "denoise:"}), t).to_string();
     assert!(pending.contains("\"denoise:retryRemove:stand-in\"") && !pending.contains("\"denoise:remove:stand-in\""), "{pending}");
     assert!(h.painted_text().iter().any(|s| s == "removal incomplete"), "{:?}", h.painted_text());
@@ -343,6 +370,7 @@ fn denoise_settings_exposes_incomplete_removal_and_retries_cleanup() {
     h.settle(SETTLE);
     h.step();
     assert!(!leaving.exists());
+    assert!(h.app.ui.toast.is_none(), "the earlier failure is no longer said: {:?}", h.app.ui.toast);
     assert_eq!(h.app.session.execute("denoise.models.list", &json!({})).unwrap()["pendingRemovals"], json!([]));
     let after = h.request("ui.widgets", json!({"filter": "denoise:"}), t).to_string();
     assert!(!after.contains("\"denoise:retryRemove:stand-in\""), "{after}");
@@ -421,6 +449,7 @@ fn faces_settings_exposes_incomplete_removal_and_retries_cleanup() {
 
     assert!(h.app.session.execute("faces.models.remove", &json!({"id": id})).is_err());
     assert!(!home.exists() && leaving.is_dir() && !leaving.join("model.onnx").exists());
+    lengthen_name(&leaving.join("face-model.json"), 120);
 
     h.app.ui.dialog = Some(Dialog::Settings { tab: "faces".into() });
     h.settle(SETTLE);
@@ -430,6 +459,7 @@ fn faces_settings_exposes_incomplete_removal_and_retries_cleanup() {
     let pending = h.request("ui.widgets", json!({"filter": "faces:"}), t).to_string();
     assert!(pending.contains(&format!("\"{retry_widget}\"")), "{pending}");
     assert!(h.painted_text().iter().any(|s| s == "removal incomplete"), "{:?}", h.painted_text());
+    assert_inside_settings_page(&mut h, &retry_widget);
     let has_retry_button = h
         .view
         .accesskit
@@ -447,15 +477,24 @@ fn faces_settings_exposes_incomplete_removal_and_retries_cleanup() {
     let still_pending = h.request("ui.widgets", json!({"filter": "faces:"}), t).to_string();
     assert!(still_pending.contains(&format!("\"{retry_widget}\"")), "{still_pending}");
 
+    // Reinstall and choose the same model while the folder is still pending.
+    h.app.run("faces.models.install", json!({"path": model.to_string_lossy(), "acknowledged": true, "activate": false})).unwrap();
+    h.app.run("faces.models.select", json!({"id": id})).unwrap();
+    let files = || ["model.onnx", "face-model.json"].map(|file| std::fs::read(home.join(file)).unwrap());
+    let reinstalled = files();
+
     // Clear the blocker and finish cleanup through the GUI Retry removal button.
     blocker.release();
     assert_eq!(h.request("ui.clickWidget", json!({"id": retry_widget}), t)["ok"], true);
     h.settle(SETTLE);
     h.step();
     assert!(!leaving.exists());
-    assert_eq!(h.app.session.execute("faces.models.list", &json!({})).unwrap()["pendingRemovals"], json!([]));
+    assert!(h.app.ui.toast.is_none(), "the earlier failure is no longer said: {:?}", h.app.ui.toast);
+    assert_eq!(files(), reinstalled, "the reinstalled model stays intact");
+    let listed = h.app.session.execute("faces.models.list", &json!({})).unwrap();
+    assert_eq!((&listed["embedder"], &listed["pendingRemovals"]), (&json!(id), &json!([])));
     let after = h.request("ui.widgets", json!({"filter": "faces:"}), t).to_string();
-    assert!(!after.contains(&format!("\"{retry_widget}\"")), "{after}");
+    assert!(!after.contains(&format!("\"{retry_widget}\"")) && after.contains(&format!("\"faces:remove:{id}\"")), "{after}");
 }
 
 /// The pretend host has a clipboard, as a desktop does: text the UI copies lands in it, and a

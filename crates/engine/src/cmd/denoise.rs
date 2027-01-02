@@ -595,18 +595,22 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
             Err(e) => return Err(fail("could not remove the model", e)),
         }
     }
-    let dir = model_change_dir(s, C)?;
+    let dir = models_dir(s, C)?;
     let home = dir.join(id);
-    // Refuse an unrecognized `.removing-<id>` collision before changing settings.
-    super::ensure_model_removal_slot(&home).map_err(|e| fail("could not remove the model", e))?;
+    // Refuse an unrecognized `.removing-<id>` collision before changing settings (the legacy choice included).
+    super::ensure_model_removal_slot(&home, "denoise-model.json").map_err(|e| fail("could not remove the model", e))?;
     // only a folder that is a model (it has a manifest) is ever deleted, and what is left of one
     if !home.join("denoise-model.json").is_file() && !super::model_removal_pending(&home) {
         return Err(bad(C, "that model is not installed"));
     }
     // the settings go first: when they can't be written, the model is still there and in use, and this can be tried again
-    let mut st = read_settings(&dir);
+    let mut st = crate::denoise::ensure_legacy_settings(&dir).map_err(EngineError::Other)?;
     if st.model.as_deref() == Some(id) {
-        st.model = installed_models(&dir).into_iter().map(|i| i.manifest.id).find(|m| m != id);
+        // one that needs files in the folder being removed would be gone with it
+        st.model = installed_models(&dir)
+            .into_iter()
+            .map(|i| i.manifest.id)
+            .find(|m| m != id && super::survives_model_removal(&dir.join(m), &home, "denoise-model.json"));
         write_settings(&dir, &st).map_err(EngineError::Other)?;
     }
     let removed = super::remove_model_folder(&home, "denoise-model.json");

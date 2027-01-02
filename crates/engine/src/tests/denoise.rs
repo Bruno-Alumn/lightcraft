@@ -15,7 +15,7 @@ use web_time::Duration;
 use crate::Session;
 use crate::denoise::{Loader, Model, PhotoState, RunOn};
 use crate::export::{ExportOptions, export_photo};
-use crate::tests_xmp::{Held, NestedBlocker, synthetic_dng_of, temp_dir};
+use crate::tests_xmp::{Held, NestedBlocker, link_file, synthetic_dng_of, temp_dir};
 
 /// A model that makes every output pixel half of its cell's colour: a picture that is plainly not the plain one.
 struct Dim {
@@ -324,6 +324,12 @@ fn a_file_added_to_an_empty_removing_folder_stays() {
     assert!(crate::cmd::remove_owned_leaving_folder(&leaving, "stand-in").is_err());
     assert_eq!(std::fs::read_dir(&leaving).unwrap().count(), 1, "nor is it marked as LightCraft's");
     assert_eq!(std::fs::read(leaving.join("keep.txt")).unwrap(), b"do not delete");
+    // one under the marker's name that holds something is not the marker
+    let late = leaving.join(".lightcraft-removing-model-stand-in");
+    std::fs::write(&late, b"not a marker").unwrap();
+    assert!(crate::cmd::remove_owned_leaving_folder(&leaving, "stand-in").is_err());
+    assert_eq!(std::fs::read(leaving.join("keep.txt")).unwrap(), b"do not delete");
+    assert_eq!(std::fs::read(&late).unwrap(), b"not a marker");
 
     drop(x.s);
     let _ = std::fs::remove_dir_all(x.dir);
@@ -341,6 +347,19 @@ fn removing_a_model_refuses_an_unrecognized_removing_folder() {
 
     let listed = x.s.execute("denoise.models.list", &json!({})).unwrap();
     assert_eq!(listed["pendingRemovals"], json!([]), "unrecognized folder must not be listed as pending cleanup");
+
+    // a refused removal writes no settings: neither a missing file nor one from before the legacy choice was recorded
+    let settings = models.join("settings.json");
+    let migrated = std::fs::read(&settings).unwrap();
+    for before in [None, Some(br#"{"model":"stand-in"}"#.to_vec())] {
+        match &before {
+            Some(bytes) => std::fs::write(&settings, bytes).unwrap(),
+            None => std::fs::remove_file(&settings).unwrap(),
+        }
+        assert!(x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).is_err());
+        assert_eq!(std::fs::read(&settings).ok(), before);
+    }
+    std::fs::write(&settings, migrated).unwrap();
 
     let err = x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).unwrap_err().to_string();
     assert!(err.contains("not created by LightCraft"), "{err}");
@@ -362,6 +381,74 @@ fn removing_a_model_refuses_an_unrecognized_removing_folder() {
     std::fs::write(&sentinel, b"still mine").unwrap();
     assert!(x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).is_err());
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"still mine");
+
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// The marker's name can already be taken, here by a second name of a file that is not LightCraft's to change.
+#[test]
+fn removing_a_model_leaves_a_file_linked_at_the_marker_name() {
+    let mut x = setup("remove-linked-marker", true);
+    let home = x.dir.join("denoise-models/stand-in");
+    let sentinel = x.dir.join("sentinel");
+    std::fs::write(&sentinel, b"do not empty").unwrap();
+    let marker = home.join(".lightcraft-removing-model-stand-in");
+    std::fs::hard_link(&sentinel, &marker).unwrap();
+
+    assert!(x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).is_err());
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"do not empty");
+    assert!(home.join("model.onnx").exists() && home.join("denoise-model.json").exists());
+    assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["model"], "stand-in");
+
+    // an empty one is what an earlier try left: the model goes
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::write(&marker, b"").unwrap();
+    x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).unwrap();
+    assert!(!home.exists());
+
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// The model that takes over must not need a file that is in the removed model's folder.
+#[test]
+fn the_replacement_for_a_removed_model_does_not_depend_on_its_folder() {
+    let mut x = setup("remove-shared", true);
+    let models = x.dir.join("denoise-models");
+    let home = models.join("stand-in");
+    let folder = |id: &str| {
+        let folder = models.join(id);
+        std::fs::create_dir(&folder).unwrap();
+        folder
+    };
+    let describe = |path: &Path, id: &str| std::fs::write(path, serde_json::to_vec(&manifest(id)).unwrap()).unwrap();
+    // (sorted before the one that should take over)
+    let linked_weights = folder("stand-in-a");
+    describe(&linked_weights.join("denoise-model.json"), "stand-in-a");
+    // its manifest is reached through the removed folder, though it ends up outside of it
+    let linked_manifest = folder("stand-in-b");
+    describe(&x.dir.join("outside.json"), "stand-in-b");
+    let linked = link_file(Path::new("..").join("stand-in").join("model.onnx"), &linked_weights.join("model.onnx"))
+        && link_file(x.dir.join("outside.json"), &home.join("through.json"))
+        && link_file(home.join("through.json"), &linked_manifest.join("denoise-model.json"));
+    if !linked {
+        drop(x.s);
+        let _ = std::fs::remove_dir_all(x.dir);
+        return;
+    }
+    std::fs::write(linked_manifest.join("model.onnx"), b"weights").unwrap();
+    // a second name of the same weights stays when the first one goes
+    let independent = folder("stand-in-c");
+    describe(&independent.join("denoise-model.json"), "stand-in-c");
+    std::fs::hard_link(home.join("model.onnx"), independent.join("model.onnx")).unwrap();
+    let listed = x.s.execute("denoise.models.list", &json!({})).unwrap();
+    assert_eq!(listed["model"], "stand-in");
+    assert_eq!(listed["models"].as_array().unwrap().iter().filter(|m| m["installed"] == true).count(), 4, "{listed}");
+
+    let reply = x.s.execute("denoise.models.remove", &json!({"id": "stand-in"})).unwrap();
+    assert_eq!(reply["model"], "stand-in-c");
+    assert_eq!(x.s.denoise.active.as_ref().map(|a| a.id.as_str()), Some("stand-in-c"));
 
     drop(x.s);
     let _ = std::fs::remove_dir_all(x.dir);

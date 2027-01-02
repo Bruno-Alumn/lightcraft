@@ -179,7 +179,7 @@ pub(crate) fn same_link(a: &Path, b: &Path) -> bool {
 /// Returns whether `a` and `b` identify the same entry without following the final symbolic link or reparse point.
 /// Unix compares device and inode; Windows compares volume serial number and nonzero file index while both
 /// entries are open. Unavailable identities and unsupported platforms return false.
-fn same_entry(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_entry(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

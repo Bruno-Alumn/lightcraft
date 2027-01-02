@@ -310,8 +310,20 @@ fn leaving_model_folder(home: &std::path::Path) -> std::path::PathBuf {
 
 enum LeavingFolder {
     Missing,
-    Owned,
+    /// What a removal leaves that stopped between deleting the marker and the folder: only the empty folder may go.
+    Empty,
+    /// It holds LightCraft's marker, so what is in it may be deleted.
+    Marked,
     Unrecognized,
+}
+
+/// Whether what is at the path of a removal marker is LightCraft's, an empty regular file; `None` when nothing is there.
+fn marker_at(marker: &std::path::Path) -> std::io::Result<Option<bool>> {
+    match std::fs::symlink_metadata(marker) {
+        Ok(m) => Ok(Some(m.is_file() && m.len() == 0)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn inspect_leaving_folder(leaving: &std::path::Path, id: &str) -> std::io::Result<LeavingFolder> {
@@ -323,31 +335,28 @@ fn inspect_leaving_folder(leaving: &std::path::Path, id: &str) -> std::io::Resul
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Ok(LeavingFolder::Unrecognized);
     }
-    let marker = leaving.join(removal_marker(id));
-    let marker_meta = match std::fs::symlink_metadata(&marker) {
-        Ok(m) => m,
-        // (an empty folder is what a removal leaves that stopped between deleting the marker and the folder)
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let empty = std::fs::read_dir(leaving)?.next().is_none();
-            return Ok(if empty { LeavingFolder::Owned } else { LeavingFolder::Unrecognized });
-        }
-        Err(e) => return Err(e),
-    };
-    let ours = marker_meta.is_file() && marker_meta.len() == 0;
-    Ok(if ours { LeavingFolder::Owned } else { LeavingFolder::Unrecognized })
+    Ok(match marker_at(&leaving.join(removal_marker(id)))? {
+        Some(true) => LeavingFolder::Marked,
+        None if std::fs::read_dir(leaving)?.next().is_none() => LeavingFolder::Empty,
+        _ => LeavingFolder::Unrecognized,
+    })
 }
 
 fn write_removal_marker(dir: &std::path::Path, id: &str) -> std::io::Result<()> {
     let marker = dir.join(removal_marker(id));
-    if let Ok(meta) = std::fs::symlink_metadata(&marker)
-        && (meta.file_type().is_symlink() || !meta.is_file())
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            format!("refusing to overwrite non-regular removal marker at {}", marker.display()),
-        ));
+    // never opened when something is there: it could be another name of a file elsewhere, which writing would empty
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&marker) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match marker_at(&marker)? {
+            Some(true) => Ok(()),
+            _ => Err(foreign_marker_error(&marker)),
+        },
+        Err(e) => Err(e),
     }
-    std::fs::File::create(&marker).map(drop)
+}
+
+fn foreign_marker_error(marker: &std::path::Path) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("refusing to overwrite {}: it was not created by LightCraft", marker.display()))
 }
 
 fn ignore_not_found(r: std::io::Result<()>) -> std::io::Result<()> {
@@ -368,10 +377,10 @@ fn remove_symlink(path: &std::path::Path, _: &std::fs::Metadata) -> std::io::Res
 
 /// Remove every entry inside a LightCraft-owned `.removing-<id>` folder except its ownership marker first,
 /// then remove the marker and the folder itself so an interrupted cleanup stays recognized for retry.
-/// Without the marker only an empty folder was LightCraft's: what is in it by now is someone else's, and stays.
+/// Without a valid marker only an empty folder can be LightCraft's: what is in it by now is someone else's, and stays.
 pub(crate) fn remove_owned_leaving_folder(leaving: &std::path::Path, id: &str) -> std::io::Result<()> {
     let marker = removal_marker(id);
-    if !leaving.join(&marker).exists() {
+    if marker_at(&leaving.join(&marker))? != Some(true) {
         return ignore_not_found(std::fs::remove_dir(leaving));
     }
     let entries = match std::fs::read_dir(leaving) {
@@ -418,21 +427,75 @@ fn unrecognized_leaving_error(leaving: &std::path::Path) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("refusing to remove {}: it was not created by LightCraft", leaving.display()))
 }
 
-/// Verify that `.removing-<id>` beside `home` is either absent or owned by LightCraft.
-/// Called before touching settings so an unrecognized collision leaves the installed model untouched.
-pub(crate) fn ensure_model_removal_slot(home: &std::path::Path) -> std::io::Result<()> {
+/// Verify that `.removing-<id>` beside `home` is either absent or owned by LightCraft, and that the model at `home` (a
+/// folder with `manifest`) has nothing of another's where its marker goes.
+/// Called before touching settings so an unrecognized collision leaves the installed model and the settings untouched.
+pub(crate) fn ensure_model_removal_slot(home: &std::path::Path, manifest: &str) -> std::io::Result<()> {
     let id = home.file_name().and_then(|n| n.to_str()).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid model path"))?;
     let leaving = leaving_model_folder(home);
-    match inspect_leaving_folder(&leaving, id)? {
-        LeavingFolder::Missing | LeavingFolder::Owned => Ok(()),
-        LeavingFolder::Unrecognized => Err(unrecognized_leaving_error(&leaving)),
+    if matches!(inspect_leaving_folder(&leaving, id)?, LeavingFolder::Unrecognized) {
+        return Err(unrecognized_leaving_error(&leaving));
     }
+    // (of a linked folder only the link goes: no marker is written into it)
+    if home.join(manifest).is_file() && !std::fs::symlink_metadata(home)?.file_type().is_symlink() {
+        let marker = home.join(removal_marker(id));
+        if marker_at(&marker)? == Some(false) {
+            return Err(foreign_marker_error(&marker));
+        }
+    }
+    Ok(())
+}
+
+/// Whether reading `file` goes through the directory entry `entry`, following every link on the way: removing that
+/// entry then takes the file away. A hard link to a file inside it doesn't go through it.
+fn reached_through(file: &std::path::Path, entry: &std::path::Path) -> bool {
+    use std::path::Component;
+    let mut path = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+    // (more links than any system follows: it can't be read as it is)
+    'follow: for _ in 0..64 {
+        let mut at = std::path::PathBuf::new();
+        let mut parts = path.components();
+        while let Some(part) = parts.next() {
+            match part {
+                Component::Prefix(_) | Component::RootDir => {
+                    at.push(part.as_os_str());
+                    continue;
+                }
+                Component::CurDir => continue,
+                Component::ParentDir => {
+                    at.pop();
+                    continue;
+                }
+                Component::Normal(name) => at.push(name),
+            }
+            // (by identity, so another spelling of the name is the same entry)
+            if crate::walk::same_entry(&at, entry) {
+                return true;
+            }
+            if let Ok(target) = std::fs::read_link(&at) {
+                let target = at.parent().map(|p| p.join(&target)).unwrap_or(target);
+                // (a target that can't be looked up, such as a mounted volume's, is gone through as the folder it is)
+                if std::fs::symlink_metadata(&target).is_ok() {
+                    path = target.join(parts.as_path());
+                    continue 'follow;
+                }
+            }
+        }
+        return false;
+    }
+    true
+}
+
+/// Whether the model in the folder `candidate` can still be read once the model at `home` is removed: neither its
+/// weights nor its `manifest` is reached through `home`. A folder at `home` without a `manifest` stays.
+pub(crate) fn survives_model_removal(candidate: &std::path::Path, home: &std::path::Path, manifest: &str) -> bool {
+    !home.join(manifest).is_file() || ["model.onnx", manifest].iter().all(|file| !reached_through(&candidate.join(file), home))
 }
 
 /// A removal of the model at `home` began and could not finish ([`remove_model_folder`] finishes it).
 pub(crate) fn model_removal_pending(home: &std::path::Path) -> bool {
     let Some(id) = home.file_name().and_then(|n| n.to_str()) else { return false };
-    matches!(inspect_leaving_folder(&leaving_model_folder(home), id), Ok(LeavingFolder::Owned))
+    matches!(inspect_leaving_folder(&leaving_model_folder(home), id), Ok(LeavingFolder::Empty | LeavingFolder::Marked))
 }
 
 /// Recognized LightCraft-owned `.removing-<id>` folders inside `dir` whose removal did not finish.
@@ -446,7 +509,7 @@ pub(crate) fn pending_model_removals(dir: &std::path::Path, valid_id: impl Fn(&s
         if !valid_id(id) {
             continue;
         }
-        if matches!(inspect_leaving_folder(&path, id), Ok(LeavingFolder::Owned)) {
+        if matches!(inspect_leaving_folder(&path, id), Ok(LeavingFolder::Empty | LeavingFolder::Marked)) {
             out.push((id.to_string(), path));
         }
     }
@@ -461,7 +524,8 @@ pub(crate) fn remove_pending_model_folder(home: &std::path::Path) -> std::io::Re
     let leaving = leaving_model_folder(home);
     match inspect_leaving_folder(&leaving, id)? {
         LeavingFolder::Missing => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no incomplete removal for that model")),
-        LeavingFolder::Owned => remove_owned_leaving_folder(&leaving, id),
+        LeavingFolder::Empty => ignore_not_found(std::fs::remove_dir(&leaving)),
+        LeavingFolder::Marked => remove_owned_leaving_folder(&leaving, id),
         LeavingFolder::Unrecognized => Err(unrecognized_leaving_error(&leaving)),
     }
 }
@@ -477,7 +541,8 @@ pub(crate) fn remove_model_folder(home: &std::path::Path, manifest: &str) -> std
     let leaving = leaving_model_folder(home);
     match inspect_leaving_folder(&leaving, id)? {
         LeavingFolder::Missing => {}
-        LeavingFolder::Owned => remove_owned_leaving_folder(&leaving, id)?,
+        LeavingFolder::Empty => ignore_not_found(std::fs::remove_dir(&leaving))?,
+        LeavingFolder::Marked => remove_owned_leaving_folder(&leaving, id)?,
         LeavingFolder::Unrecognized => return Err(unrecognized_leaving_error(&leaving)),
     }
     if !home.join(manifest).is_file() {

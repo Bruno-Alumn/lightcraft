@@ -506,7 +506,8 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         }
     }
     for p in &pending {
-        pending_removal_row(app, ui, t, p);
+        let installed = all.iter().any(|m| m["id"] == p["id"] && m["installed"] == true);
+        pending_removal_row(app, ui, t, p, installed);
     }
     for m in &all {
         let dl = downloads.iter().find(|d| d["id"] == m["id"]);
@@ -800,34 +801,70 @@ fn install_button(ui: &mut egui::Ui, enabled: bool, busy: bool) -> bool {
     real && enabled && ui.is_enabled() && shown.clicked()
 }
 
-fn pending_removal_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &Value) {
+fn pending_removal_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, p: &Value, installed: bool) {
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let Some(id) = p["id"].as_str().filter(|id| !id.is_empty()) else { return };
     let name = p["name"].as_str().filter(|name| !name.is_empty()).unwrap_or(id);
     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, gap.tight as i8)).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
+        // the button takes its room first: the text wraps in what is left, so a long name can't push it off the page
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            let r = model_button(ui, &format!("denoise:retryRemove:{id}"), "Retry removal");
+            if r.clicked() {
+                remove_model(app, ui.ctx(), "denoise.models.remove", id, true, installed, sentence);
+                app.caches.denoise.epoch += 1;
+            }
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(name).color(t.text));
                     ui.label(RichText::new(tr("removal incomplete")).color(t.caution));
                 });
-                ui.label(
-                    RichText::new(tr("Leftover files from an earlier removal could not be deleted."))
-                        .font(Tokens::role(ui, TypeRole::Label))
-                        .color(t.text_dim),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(tr("Leftover files from an earlier removal could not be deleted."))
+                            .font(Tokens::role(ui, TypeRole::Label))
+                            .color(t.text_dim),
+                    )
+                    .wrap(),
                 );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let r = model_button(ui, &format!("denoise:retryRemove:{id}"), "Retry removal");
-                if r.clicked() {
-                    if let Err(e) = app.run("denoise.models.remove", json!({"id": id, "pendingOnly": true})) {
-                        app.toast_error(ui.ctx(), sentence(&e));
-                    }
-                    app.caches.denoise.epoch += 1;
-                }
             });
         });
     });
+}
+
+/// The removal error on screen: its command, model id and whether only a leftover folder was asked for, then the text
+/// and expiry of its toast.
+type RemovalError = (&'static str, String, bool, String, u64);
+
+/// A Settings row's removal of a model (`pending_only`: of what an earlier one left), saying why when it fails. Once it
+/// succeeds, the error an earlier try left on screen is taken down. `installed`: a model of that id is listed as such.
+pub(crate) fn remove_model(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    command: &'static str,
+    id: &str,
+    pending_only: bool,
+    installed: bool,
+    sentence: fn(&str) -> String,
+) {
+    let slot = egui::Id::unique("model-removal-error");
+    let params = if pending_only { json!({"id": id, "pendingOnly": true}) } else { json!({"id": id}) };
+    match app.run(command, params) {
+        Err(e) => {
+            app.toast_error(ctx, sentence(&e));
+            if let Some((text, until, _)) = &app.ui.toast {
+                let shown: RemovalError = (command, id.to_string(), pending_only, text.clone(), until.to_bits());
+                ctx.data_mut(|d| d.insert_temp(slot, shown));
+            }
+        }
+        Ok(_) => {
+            let Some((of, of_id, of_pending, text, until)) = ctx.data(|d| d.get_temp::<RemovalError>(slot)) else { return };
+            // (cleaning up a leftover folder says nothing about why an installed model could not be removed)
+            let same = of == command && of_id == id && (of_pending || !pending_only || !installed);
+            if same && app.ui.toast.as_ref().is_some_and(|toast| toast.0 == text && toast.1.to_bits() == until) {
+                app.ui.toast = None;
+            }
+        }
+    }
 }
 
 fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, dl: Option<&Value>, can_run: bool) {
@@ -898,9 +935,7 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                 if installed {
                     let r = model_button(ui, &format!("denoise:remove:{id}"), "Remove");
                     if r.clicked() {
-                        if let Err(e) = app.run("denoise.models.remove", json!({"id": id})) {
-                            app.toast_error(ui.ctx(), sentence(&e));
-                        }
+                        remove_model(app, ui.ctx(), "denoise.models.remove", &id, false, installed, sentence);
                         app.caches.denoise.epoch += 1;
                     }
                     if selected {

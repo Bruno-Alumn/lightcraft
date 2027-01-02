@@ -35,6 +35,20 @@ pub(crate) fn temp_dir(tag: &str) -> PathBuf {
     d
 }
 
+/// A symbolic link at `link` to the file `original`. `false` (the test is skipped) where this account may not make one.
+pub(crate) fn link_file(original: impl AsRef<Path>, link: &Path) -> bool {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(original, link).unwrap();
+    #[cfg(windows)]
+    if let Err(e) = std::os::windows::fs::symlink_file(original, link) {
+        // (1314: ERROR_PRIVILEGE_NOT_HELD)
+        assert_eq!(e.raw_os_error(), Some(1314), "{e}");
+        lightcraft_testkit::skip!(System, "this account may not make symbolic links");
+        return false;
+    }
+    true
+}
+
 /// While it lives, its file can be read, but not replaced or removed.
 pub(crate) struct Held {
     #[cfg(windows)]

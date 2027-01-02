@@ -36,9 +36,10 @@
   the strictest way to write a file through to its disk, and LightCraft now uses the next best there (issue #7646).
 
 ### Removing a model that fails can be tried again
-- When a Denoise or face recognition model is removed while its settings can't be saved (a full or read-only drive), or
-  while another program has the model open, the model stays installed and can be removed again. Before, its files could
-  be gone while the settings still named it, and removing it again said that it isn't installed (issue #7469).
+- When removing a Denoise or face recognition model fails because its settings can't be saved (a full or read-only
+  drive), or because the system won't rename its folder or delete its weights (on Windows, for example, while another
+  program has the model open), the model stays installed and can be removed again. Before, its files could be gone
+  while the settings still named it, and removing it again said that it isn't installed (issue #7469).
 - If cleanup fails after the model's weights are deleted, Settings shows the incomplete removal with a Retry removal
   button so leftover files can be cleared once the obstruction is gone.
 

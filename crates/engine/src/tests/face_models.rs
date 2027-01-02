@@ -518,6 +518,58 @@ fn removing_a_face_model_refuses_an_unrecognized_removing_folder() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The recogniser that takes over must not need a file that is in the removed model's folder.
+#[test]
+fn the_replacement_for_a_removed_face_model_does_not_depend_on_its_folder() {
+    use crate::tests_xmp::link_file;
+    let d = temp("remove-shared");
+    let mut s = session(&d);
+    let r = s.execute("faces.models.install", &json!({"path": model_file(&d, "Mine.onnx", 64), "acknowledged": true})).unwrap();
+    let id = r["installed"]["id"].as_str().unwrap().to_string();
+    let models = d.join("models");
+    let home = models.join(&id);
+    let manifest: Value = serde_json::from_slice(&std::fs::read(home.join("face-model.json")).unwrap()).unwrap();
+    let folder = |id: &str| {
+        let folder = models.join(id);
+        std::fs::create_dir(&folder).unwrap();
+        folder
+    };
+    let describe = |path: &std::path::Path, id: &str| {
+        let mut manifest = manifest.clone();
+        manifest["id"] = json!(id);
+        std::fs::write(path, manifest.to_string()).unwrap();
+    };
+    // (sorted before the one that should take over, as is every id the removed model may have)
+    let linked_weights = folder("a-linked-weights");
+    describe(&linked_weights.join("face-model.json"), "a-linked-weights");
+    // its manifest is reached through the removed folder, though it ends up outside of it
+    let linked_manifest = folder("b-linked-manifest");
+    describe(&d.join("outside.json"), "b-linked-manifest");
+    let linked = link_file(std::path::Path::new("..").join(&id).join("model.onnx"), &linked_weights.join("model.onnx"))
+        && link_file(d.join("outside.json"), &home.join("through.json"))
+        && link_file(home.join("through.json"), &linked_manifest.join("face-model.json"));
+    if !linked {
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+        return;
+    }
+    std::fs::copy(home.join("model.onnx"), linked_manifest.join("model.onnx")).unwrap();
+    // a second name of the same weights stays when the first one goes
+    let independent = folder("c-independent");
+    describe(&independent.join("face-model.json"), "c-independent");
+    std::fs::hard_link(home.join("model.onnx"), independent.join("model.onnx")).unwrap();
+    let listed = s.execute("faces.models.list", &json!({})).unwrap();
+    for other in ["a-linked-weights", "b-linked-manifest", "c-independent"] {
+        assert_eq!(find(&listed, other)["installed"], true, "{listed}");
+    }
+
+    let reply = s.execute("faces.models.remove", &json!({"id": id})).unwrap();
+    assert_eq!(reply["embedder"], "c-independent");
+    assert_eq!(settings_of(&d), json!({"enabled": true, "embedder": "c-independent"}));
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn a_failed_face_model_cleanup_after_rename_is_exposed_and_can_be_retried() {
     use crate::tests_xmp::NestedBlocker;
