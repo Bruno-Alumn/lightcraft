@@ -812,6 +812,16 @@ fn sets_develop(op: &Op, id: PhotoId) -> bool {
     }
 }
 
+/// Whether `op` takes photo `id` out or adds it, itself or inside a batch (a record replaced by another).
+fn replaces_photo(op: &Op, id: PhotoId) -> bool {
+    match op {
+        Op::RemovePhoto { id: target } => *target == id,
+        Op::AddPhoto { photo } => photo.id == id,
+        Op::Batch { ops } => ops.iter().any(|op| replaces_photo(op, id)),
+        _ => false,
+    }
+}
+
 /// The most photos an edit may touch for the view to follow it photo by photo; a larger edit is worked out whole.
 const MAX_FOLLOWED: usize = 256;
 
@@ -1875,13 +1885,20 @@ impl Session {
 
     /// [`Session::commit_keeping_wb`] for a batch that can land while a slider is dragged on one of its photos. Undo goes
     /// back to what the catalog held, so that photo first gets back the settings from before the drag: its preview was
-    /// never committed. A batch that fails leaves the drag as it was. When the preview decodes the photo differently
+    /// never committed. A batch that fails leaves the drag as it was, and so does one that takes that photo out and adds
+    /// it again without setting its settings: the preview is put back on the new record, uncommitted. When the preview decodes the photo differently
     /// from the committed settings, the swap and the putting back need the lock of a running Discard Smart Previews: it
     /// is taken once, before the catalog is touched, and held through them and the batch, so a discard that holds it
     /// refuses the batch with the catalog and the preview as they were, and cannot take it between the swap and the
     /// putting back. Else neither needs it, and the batch takes it only if its own edits do, as outside a drag.
     pub(crate) fn commit_keeping_wb_in_a_drag(&mut self, label: &str, op: Op) -> Result<()> {
-        let dragged = self.interaction.as_ref().filter(|i| sets_develop(&op, i.photo) && self.catalog.photo(i.photo).is_some());
+        let dragged = self
+            .interaction
+            .as_ref()
+            .filter(|i| (sets_develop(&op, i.photo) || replaces_photo(&op, i.photo)) && self.catalog.photo(i.photo).is_some());
+        // A batch that takes the photo out and adds it again without setting its settings leaves the drag going: the
+        // preview is put back once the batch is in, where a batch that sets them commits them over it.
+        let keeps_preview = dragged.is_some_and(|i| !sets_develop(&op, i.photo));
         let committed = dragged.map(|i| {
             let (settings, edited) = i.committed();
             Op::SetDevelop { id: i.photo, settings: settings.clone(), label: i.label.clone(), edited: edited.clone() }
@@ -1904,10 +1921,11 @@ impl Session {
         let mut held: Held<'_> = None;
         let preview = self.apply_through_held(committed, Catalog::apply, true, None, &mut held)?;
         let result = self.commit_op(label, op, true, AutoWb::Keep, &[], CommitExtras { held: Some(&mut held), ..Default::default() });
-        if let Err(e) = &result
-            && !matches!(e, EngineError::Catalog(CatalogError::PartlyApplied { .. }))
-            && let Err(e) = self.apply_through_held(preview, Catalog::apply, true, None, &mut held)
-        {
+        let put_back = match &result {
+            Ok(()) => keeps_preview,
+            Err(e) => !matches!(e, EngineError::Catalog(CatalogError::PartlyApplied { .. })),
+        };
+        if put_back && let Err(e) = self.apply_through_held(preview, Catalog::apply, true, None, &mut held) {
             log::warn!("{label}: the preview of the drag was not put back: {e}");
         }
         result

@@ -567,6 +567,33 @@ fn an_import_that_keeps_the_edits_does_not_commit_a_drag() {
     assert_eq!((&photo.develop, &photo.edited), (&own, &edited));
 }
 
+/// A photo whose first edit is the running drag has no edits to keep, and the import gives it the catalog's settings. When
+/// those are the ones it has, there is nothing to write: letting go without another move still commits the drag.
+#[test]
+fn an_import_that_gives_a_first_edit_the_settings_it_has_does_not_commit_a_drag() {
+    let mut s = crate::Session::new();
+    let id = library_photo(&mut s, "/missing/test.ARW", |_| {});
+    let imported = s.develop_of(id).unwrap();
+    let edited = s.catalog.photo(id).unwrap().edited.clone();
+    assert!(edited.is_none(), "no edits yet");
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.begin_interaction("Exposure").unwrap();
+    let mut d = (*imported).clone();
+    d.light.exposure = -1.0;
+    s.set_develop(id, d, "Exposure").unwrap();
+    let preview = s.develop_of(id).unwrap();
+    let mut data = sample();
+    data.photos.iter_mut().for_each(|p| p.settings.clear());
+    let report = apply(&mut s, data, false).unwrap();
+    assert_eq!(report["mapping"]["1"], id.0, "the import reached the photo");
+    assert_eq!(s.develop_of(id).unwrap(), preview, "the drag goes on");
+    s.end_interaction().unwrap();
+    assert_eq!(s.develop_of(id).unwrap(), preview, "letting go commits the drag");
+    s.undo_step().unwrap();
+    let photo = s.catalog.photo(id).unwrap();
+    assert_eq!((&photo.develop, &photo.edited), (&imported, &edited), "Undo goes back to the settings from before the drag");
+}
+
 /// The look `updateExisting` gives an untouched photo already in the library keeps the photo's own
 /// rendering process, and its new virtual copy takes its master's: going back to a file import's
 /// look is not a move to a newer process (review of #5062).
@@ -3287,6 +3314,50 @@ fn native_video_reimport_repairs_kind_without_losing_edits_or_memberships() {
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(s.catalog.to_snapshot(), after);
     assert_eq!(s.visible(), &[id]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The repair of a record's kind takes the photo out and adds it again: a slider dragged on it goes on, and letting go
+/// without another move commits the drag, where taking it back brings back the settings from before it.
+#[test]
+fn a_kind_repair_does_not_end_a_drag_on_the_photo() {
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-video-reimport-drag-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("videos.lrcat");
+    let mut tables = photo_tables((dir.to_str().unwrap(), ""));
+    tables[2].2[2] = SqlValue::Text("clip.MOV".into());
+    tables[3].2[3] = SqlValue::Text("VIDEO".into());
+    std::fs::write(&path, native_catalog(&tables)).unwrap();
+    for release in [true, false] {
+        let mut s = crate::Session::new();
+        let id = s.catalog.alloc_photo_id();
+        let photo =
+            Photo::new(id, Source::File { path: dir.join("Photos/clip.MOV").to_string_lossy().into() }, "clip.MOV", "VIDEO", 1920, 1080, "before");
+        s.commit("Previous import", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let exposure = |s: &mut crate::Session, ev| {
+            let mut d = (*s.develop_of(id).unwrap()).clone();
+            d.light.exposure = ev;
+            s.set_develop(id, d, "Exposure").unwrap();
+            s.develop_of(id).unwrap()
+        };
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        let own = exposure(&mut s, 0.75);
+        let edited = s.catalog.photo(id).unwrap().edited.clone();
+        s.begin_interaction("Exposure").unwrap();
+        let preview = exposure(&mut s, 1.0);
+        let result = s.execute("library.importLightroom", &json!({"path": path})).unwrap();
+        assert_eq!(result["mapping"]["1"], id.0, "the import reached the photo");
+        assert_eq!(s.catalog.photo(id).unwrap().kind, lightcraft_catalog::MediaKind::Video, "the kind was repaired");
+        assert_eq!(s.develop_of(id).unwrap(), preview, "release {release}: the drag goes on");
+        if release {
+            s.end_interaction().unwrap();
+            assert_eq!(s.develop_of(id).unwrap(), preview, "letting go commits the drag");
+        } else {
+            s.cancel_interaction().unwrap();
+            let photo = s.catalog.photo(id).unwrap();
+            assert_eq!((&photo.develop, &photo.edited), (&own, &edited), "taking it back brings back the settings from before it");
+        }
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

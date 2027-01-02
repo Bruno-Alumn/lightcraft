@@ -1962,8 +1962,9 @@ fn content_duplicate(
     p
 }
 
-/// `keeps_settings`: the photo keeps the settings it has, so none are written. A slider may be dragged on it, and the
-/// settings the catalog holds are then the drag's preview, which is the drag's to commit or to take back.
+/// `keeps_settings`: the photo keeps the settings it has, so none are written, also when its record is replaced (a repair).
+/// A slider may be dragged on it, and the settings the catalog holds are then the drag's preview, which is the drag's to
+/// commit or to take back.
 fn stage_existing(ops: &mut Vec<Op>, before: &Photo, p: &Photo, promoted: bool, keeps_settings: bool) {
     let repair = before.kind != p.kind || before.import_look != p.import_look;
     if repair {
@@ -1972,6 +1973,12 @@ fn stage_existing(ops: &mut Vec<Op>, before: &Photo, p: &Photo, promoted: bool, 
         let mut repaired = before.clone();
         repaired.kind = p.kind;
         repaired.import_look.clone_from(&p.import_look);
+        if keeps_settings {
+            // (`before` may hold a drag's preview: the record is added with the settings it keeps, and the drag's preview is
+            // put back on it after the batch)
+            repaired.develop.clone_from(&p.develop);
+            repaired.edited.clone_from(&p.edited);
+        }
         ops.extend([Op::RemovePhoto { id: p.id }, Op::AddPhoto { photo: Box::new(repaired) }]);
     }
     if promoted {
@@ -1984,7 +1991,7 @@ fn stage_existing(ops: &mut Vec<Op>, before: &Photo, p: &Photo, promoted: bool, 
         Op::SetMeta { id: p.id, meta: Box::new(p.meta.clone()) },
         Op::SetCaptured { id: p.id, captured: p.captured.clone() },
     ]);
-    if repair || !keeps_settings {
+    if !keeps_settings {
         ops.push(Op::SetDevelop { id: p.id, settings: p.develop.clone(), label: "Lightroom catalog".into(), edited: p.edited.clone() });
     }
     ops.extend(
@@ -2389,7 +2396,11 @@ impl LightroomApply {
                 let before = earlier.map_or(stored, Arc::new);
                 let promoted = was_local && promoted.insert(p.id);
                 imported += usize::from(promoted);
-                let keeps_settings = keep_develop && library_photo(s, p.id).is_some_and(|own| own.develop == p.develop && own.edited == p.edited);
+                // (also a photo whose first edit is a running drag, when the row gives it no other settings and the import
+                // does not update existing photos: nothing to write, and a write would commit the drag)
+                let dragged = s.interaction.as_ref().is_some_and(|i| i.photo == p.id) && !self.update_existing;
+                let keeps_settings =
+                    (keep_develop || dragged) && library_photo(s, p.id).is_some_and(|own| own.develop == p.develop && own.edited == p.edited);
                 stage_existing(&mut ops, &before, &p, promoted, keeps_settings);
                 // (a photo this import itself added has no earlier settings to keep in its History)
                 if !keep_develop && !new_file && !staged_record {
