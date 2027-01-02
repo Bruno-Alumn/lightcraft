@@ -3167,7 +3167,14 @@ impl Session {
 
     /// [`Self::sidecar_op`] with `p` as photo `id`'s state before the sidecar is merged in.
     fn sidecar_op_on(&self, id: PhotoId, p: &lightcraft_catalog::Photo, sc: SidecarData) -> Op {
-        let sc = sc.resolve_label(&self.catalog);
+        let mut sc = sc.resolve_label(&self.catalog);
+        // a crop that can't be placed was the other app's only edit: nothing of it replaces the photo's edits
+        if sc.replaces_ours
+            && sc.unframed_crop.is_some()
+            && matches!(&sc.develop, Some(DevelopPatch::Partial(v)) if !crate::crs::partial_has_edits(v))
+        {
+            sc.develop = None;
+        }
         let mut q = p.clone();
         // (a rendered file's embedded settings are in its pixels already and were left out: nothing replaces the edits then)
         let replaces_ours = sc.replaces_ours && sc.develop.is_some();

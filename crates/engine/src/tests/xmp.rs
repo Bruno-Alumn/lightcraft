@@ -1721,6 +1721,39 @@ fn another_apps_later_edits_in_a_dng_we_made_are_read() {
     }
 }
 
+/// Another app's crop that can't be placed (the file couldn't be looked at) changes nothing by itself. Beside another
+/// edit of that app it is left out, and the rest replaces ours.
+#[test]
+fn another_apps_crop_that_cant_be_placed_leaves_the_photos_edits() {
+    let src = temp_dir("dng-unplaced-crop");
+    let file = src.join("a.dng");
+    std::fs::write(&file, synthetic_dng("")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.7})).unwrap();
+    let edited = s.develop_of(id).unwrap();
+    let ours = crate::sidecar::sidecar_packet(s.catalog.photo(id).unwrap(), &s.catalog);
+    let read = |shadows: &str| {
+        let crs = format!(
+            r#"<rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:ProcessVersion="6.7"
+            crs:WhiteBalance="As Shot" crs:Exposure2012="0.00" crs:Shadows2012="{shadows}" crs:Sharpness="25" crs:CropTop="0.25"
+            crs:CropLeft="0" crs:CropBottom="1" crs:CropRight="1" crs:CropAngle="0" crs:HasSettings="True" crs:HasCrop="True""#
+        );
+        let packet = ours.replacen("<rdf:Description", &crs, 1);
+        let mut sc = crate::sidecar::parse_packet_with(&packet, crate::crs::Target::RawAbsolute, lightcraft_meta::RegionFrame::Detect, true).unwrap();
+        assert!(sc.prepare_frame(None).is_some(), "the crop is held");
+        let mut cat = s.catalog.clone();
+        cat.apply(s.sidecar_op(id, sc).unwrap()).unwrap();
+        cat.photo(id).unwrap().develop.clone()
+    };
+    assert_eq!(read("0"), edited);
+    let toned = read("+40");
+    assert_eq!((toned.light.exposure, toned.light.shadows), (0.0, 40.0));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// The same two blocks in a JPEG describe what its pixels already show, so the photo keeps its edits in the library.
 #[test]
 fn another_apps_later_edits_in_a_jpeg_leave_the_photos_own() {

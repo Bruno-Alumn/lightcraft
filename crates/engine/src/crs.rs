@@ -167,16 +167,24 @@ pub(crate) fn has_preview_adjustments(props: &Props, values: &crate::crs_masks::
 /// An app that only saves a rating writes its neutral settings too, with its own sharpening, noise reduction and lens
 /// profile defaults: those are no edit.
 pub(crate) fn has_edits(props: &Props, values: &crate::crs_masks::Values) -> bool {
-    imported_alone(props, values).is_some_and(|s| {
-        changes_tone_or_colour(&s)
-            || s.crop.geometry != Default::default()
-            || !s.spots.is_empty()
-            || s.masks.iter().any(mask_edits)
-            || !s.geometry.is_identity()
-            || s.optics.distortion != 0.0
-            || s.grain.amount != 0.0
-            || s.hdr.enabled
-    })
+    imported_alone(props, values).is_some_and(|s| are_edits(&s))
+}
+
+/// Whether what is left of a packet's mapped settings (`partial`) is still an edit ([`has_edits`]), once a crop that
+/// can't be placed was taken out of them.
+pub(crate) fn partial_has_edits(partial: &Value) -> bool {
+    lightcraft_develop::DevelopSettings::from_json(partial).is_ok_and(|s| are_edits(&s))
+}
+
+fn are_edits(s: &lightcraft_develop::DevelopSettings) -> bool {
+    changes_tone_or_colour(s)
+        || s.crop.geometry != Default::default()
+        || !s.spots.is_empty()
+        || s.masks.iter().any(mask_edits)
+        || !s.geometry.is_identity()
+        || s.optics.distortion != 0.0
+        || s.grain.amount != 0.0
+        || s.hdr.enabled
 }
 
 /// The packet's `crs:` settings on their own, as the import reads them for a raw. `None` without any adjustment.
