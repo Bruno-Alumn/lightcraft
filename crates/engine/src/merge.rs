@@ -200,6 +200,7 @@ impl MergeJob {
         check: &(dyn Fn(usize, &[u8]) -> std::result::Result<(), String> + Sync),
         progress: &ProgressFn,
         span: (f32, f32),
+        unread: &std::sync::Mutex<Vec<PhotoId>>,
     ) -> std::result::Result<Vec<Frame>, String> {
         use rayon::prelude::*;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -208,7 +209,7 @@ impl MergeJob {
         let stopped = AtomicBool::new(false);
         let n = self.sources.len();
         let at = |k: usize| span.0 + (span.1 - span.0) * k as f32 / n as f32;
-        let one = |(i, (_, path)): (usize, &(PhotoId, String))| {
+        let one = |(i, (id, path)): (usize, &(PhotoId, String))| {
             if stopped.load(Relaxed) || !progress(at(done.load(Relaxed)), "Reading photos") {
                 stopped.store(true, Relaxed);
                 return Err("cancelled".to_string());
@@ -223,7 +224,10 @@ impl MergeJob {
                 load.orient,
                 &crate::camera_preview::starting_colour_tags,
             )
-            .map_err(|e| format!("{path}: {e}"));
+            .map_err(|e| {
+                unread.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(*id);
+                format!("{path}: {e}")
+            });
             let k = done.fetch_add(1, Relaxed) + 1;
             if !progress(at(k), "Reading photos") {
                 stopped.store(true, Relaxed);
@@ -286,22 +290,25 @@ impl MergeJob {
         Ok((load, sizes))
     }
 
-    /// Run the merge. `progress(fraction, stage)` returns false to cancel. When a raw's file can't be read (it went
-    /// offline), the JPEGs beside the raws are merged, if all of them were asked for too; `missingRaws` in the result's
+    /// Run the merge. `progress(fraction, stage)` returns false to cancel. When a raw can't be read (its file
+    /// went offline, or is damaged), the JPEGs beside the raws are merged, if all of them were asked for too; `missingRaws` in the result's
     /// info then lists the raws that couldn't be read.
     pub fn run(&self, progress: &ProgressFn) -> std::result::Result<MergeOutput, String> {
-        let failed = match self.run_sources(progress) {
+        let unread = std::sync::Mutex::new(Vec::new());
+        let failed = match self.run_sources(progress, &unread) {
             Err(e) if e != "cancelled" => e,
             done => return done,
         };
+        let unread = unread.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(job) = self.as_images() else { return Err(failed) };
-        // (only a merge that failed reads them again, to tell a file that is gone from any other failure)
+        // (only a merge that failed reads the others again: it stopped at the first one)
         let replaced = self.sources.iter().filter(|s| !job.sources.contains(s));
-        let missing: Vec<&str> = replaced.filter(|(_, path)| (self.read)(path).is_err()).map(|(_, path)| path.as_str()).collect();
+        let missing: Vec<&str> =
+            replaced.filter(|(id, path)| unread.contains(id) || (self.read)(path).is_err()).map(|(_, path)| path.as_str()).collect();
         if missing.is_empty() {
             return Err(failed);
         }
-        let mut out = job.run_sources(progress)?;
+        let mut out = job.run_sources(progress, &Default::default())?;
         out.info["missingRaws"] = json!(missing);
         Ok(out)
     }
@@ -312,7 +319,8 @@ impl MergeJob {
         Some(MergeJob { sources, sizes, images: None, ..self.clone() })
     }
 
-    fn run_sources(&self, progress: &ProgressFn) -> std::result::Result<MergeOutput, String> {
+    /// `unread` gets the sources that could not be read or decoded.
+    fn run_sources(&self, progress: &ProgressFn, unread: &std::sync::Mutex<Vec<PhotoId>>) -> std::result::Result<MergeOutput, String> {
         if self.sources.len() < self.kind.min_photos() {
             return Err(format!("select at least {} photos", self.kind.min_photos()));
         }
@@ -377,7 +385,7 @@ impl MergeJob {
         let mut lens = Vec::new();
         let (image, color, orientation, metadata, baseline, samples, crop, mut info, ghost) = match &self.kind {
             MergeKind::Hdr { hdr } => {
-                let frames = self.load(load, &check, progress, (0.0, 0.3))?;
+                let frames = self.load(load, &check, progress, (0.0, 0.3), unread)?;
                 let p = sub(0.3, 0.9);
                 let mut r = lightcraft_merge::merge_hdr(frames, hdr, &p).map_err(err)?;
                 lens = std::mem::take(&mut r.lens);
@@ -392,7 +400,7 @@ impl MergeJob {
                 (r.radiance, r.color, r.orientation, r.metadata, r.baseline_exposure, lightcraft_merge::DngSamples::Half, None, info, ghost)
             }
             MergeKind::Panorama { pano } => {
-                let frames = self.load(load, &check, progress, (0.0, 0.25))?;
+                let frames = self.load(load, &check, progress, (0.0, 0.25), unread)?;
                 let p = sub(0.25, 0.9);
                 let scale = areas(&frames, 1);
                 let frame_px = pixels(&frames);
@@ -413,7 +421,7 @@ impl MergeJob {
                 )
             }
             MergeKind::HdrPanorama { hdr, pano, bracket } => {
-                let frames = self.load(load, &check, progress, (0.0, 0.2))?;
+                let frames = self.load(load, &check, progress, (0.0, 0.2), unread)?;
                 let b =
                     if *bracket >= 2 { *bracket } else { detect_bracket(&frames).ok_or("could not detect the bracket size from EXIF; set it")? };
                 if !frames.len().is_multiple_of(b) || frames.len() / b < 2 {

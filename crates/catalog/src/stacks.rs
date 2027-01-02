@@ -299,15 +299,18 @@ impl Catalog {
 
     /// The photos of `asked` that a merge of `frames` (one photo per file, as [`Catalog::bracket_sets`] gives them) was
     /// asked for in another form: those not in `frames` that are of the same file as one of them, such as a virtual
-    /// copy asked for where its photo is the frame, or of the same shot, such as the JPEG beside a raw. `frames` is left
+    /// copy asked for where its photo is the frame, or of the same shot, such as the JPEG beside a raw. A stack is asked
+    /// for whole by any of its photos, so the images in the stacks of `frames` count as asked for too. `frames` is left
     /// out of the result; `asked` keeps its order.
     pub fn asked_as_frames(&self, frames: &[PhotoId], asked: &[PhotoId]) -> Vec<PhotoId> {
         let files: HashSet<&str> = frames.iter().filter_map(|id| self.file_of(*id)).collect();
-        let shots = self.shots(frames.iter().chain(asked));
+        let stacked = frames.iter().filter_map(|id| self.stack_of(*id)).flat_map(|s| &s.photos).copied();
+        let asked: Vec<PhotoId> = asked.iter().copied().chain(stacked.filter(|id| self.is_live_image(*id))).collect();
+        let shots = self.shots(frames.iter().chain(&asked));
         let taken: HashSet<&Shot> = frames.iter().filter_map(|id| shots.get(id)).collect();
         let mut seen: HashSet<PhotoId> = frames.iter().copied().collect();
         let same = |id: &PhotoId| self.file_of(*id).is_some_and(|path| files.contains(path)) || shots.get(id).is_some_and(|s| taken.contains(s));
-        asked.iter().copied().filter(|id| same(id) && seen.insert(*id)).collect()
+        asked.into_iter().filter(|id| same(id) && seen.insert(*id)).collect()
     }
 
     /// The bracket sets among `ids`, an HDR merge each: every stack one of them is in (its photos, less earlier merge
@@ -638,13 +641,16 @@ impl Catalog {
     }
 
     /// The [`Shot`] of each raw and image among `ids` that has a file. Photos of one folder and name that were taken more
-    /// than [`SAME_SHOT`] seconds apart are different shots; one without a capture time goes with the first of them.
+    /// than [`SAME_SHOT`] seconds apart are different shots; one without a capture time goes with the first of them. So does
+    /// one without any camera data: an edited or sent JPEG that lost its own has its file's date for a capture time.
     fn shots<'a>(&self, ids: impl IntoIterator<Item = &'a PhotoId>) -> Shots {
         let mut named: HashMap<(String, String), Vec<(Option<i64>, PhotoId)>> = HashMap::new();
         for p in ids.into_iter().filter_map(|id| self.photos.get(id)).filter(|p| p.kind != MediaKind::Video) {
             if let Some(name) = self.file_of(p.id).and_then(shot_of) {
+                let m = &p.meta;
+                let by_camera = !(m.camera.is_empty() && m.shutter.is_empty() && m.aperture.is_none() && m.iso.is_none());
                 // (a date without a time tells no shots apart)
-                let at = p.captured.as_deref().filter(|t| t.trim().len() >= 16).and_then(iso_seconds);
+                let at = p.captured.as_deref().filter(|t| by_camera && t.trim().len() >= 16).and_then(iso_seconds);
                 named.entry(name).or_default().push((at, p.id));
             }
         }
@@ -1242,6 +1248,13 @@ mod tests {
         assert_eq!(kept, [vec![raw], vec![raw], vec![raw], vec![raw, jpeg]]);
         assert!(c.asked_as_frames(&[raw], &[raw, jpeg]).is_empty());
         assert_eq!(c.as_images(&[raw], &[jpeg]), None, "nor does it stand in for the raw");
+        // a JPEG that lost its camera data has the date of its file
+        c.apply(Op::SetMeta { id: jpeg, meta: Box::default() }).unwrap();
+        assert_eq!(c.one_per_shot(&[raw, jpeg]), [raw]);
+        // the cover of a stack asks for the JPEGs in it too
+        let stack = c.alloc_stack_id();
+        c.apply(Op::AddStack { stack: Stack { id: stack, photos: vec![raw, jpeg], collapsed: false } }).unwrap();
+        assert_eq!(c.asked_as_frames(&[raw], &[raw]), [jpeg]);
     }
 
     /// A raw whose sensor data can't be decoded (`preview_only`) neither replaces a stacked JPEG bracket nor drops the

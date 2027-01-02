@@ -592,10 +592,16 @@ fn a_raw_and_its_jpeg_are_merged_as_the_raw() {
     assert!(e.to_string().contains("at least 2"), "{e}");
     // a raw that goes missing after the merge was planned: the JPEGs are merged, and the result says why
     let missing = job.sources[1].1.clone();
-    std::fs::remove_file(&missing).unwrap();
-    let out = job.run(&|_, _| true).unwrap();
-    assert_eq!(out.info["missingRaws"], json!([missing]));
-    assert!([ids[1], ids[3]].contains(&out.info["reference"].as_u64().unwrap()), "{}", out.info);
+    for damaged in [true, false] {
+        if damaged {
+            std::fs::write(&missing, b"not a photo").unwrap()
+        } else {
+            std::fs::remove_file(&missing).unwrap()
+        }
+        let out = job.run(&|_, _| true).unwrap();
+        assert_eq!(out.info["missingRaws"], json!([missing]));
+        assert!([ids[1], ids[3]].contains(&out.info["reference"].as_u64().unwrap()), "{}", out.info);
+    }
     // not when only the raws were asked for, nor when a raw has no JPEG
     for asked in [vec![ids[0], ids[2]], vec![ids[0], ids[1], ids[2]]] {
         let (kind, finish) = crate::merge::parse("merge.hdr", &json!({})).unwrap();
