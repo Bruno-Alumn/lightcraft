@@ -301,9 +301,10 @@ fn auto_write_keeps_a_committed_rating_when_a_drag_is_cancelled_or_returns_to_it
     }
 }
 
-/// Redo ends a drag first. The drag's edit reaches its sidecar also when the step can't be redone then.
+/// Redo ends a drag first. The drag's edit reaches its sidecar also when the step can't be redone then, and when it makes
+/// a folder again, which saves the library at once.
 #[test]
-fn auto_write_keeps_a_drag_that_a_failed_redo_ended() {
+fn auto_write_keeps_a_drag_that_a_folders_redo_ended() {
     let src = temp_dir("drag-failed-redo");
     let lib = temp_dir("drag-failed-redo-library");
     write_png(&src.join("drag.png"), 3);
@@ -317,9 +318,22 @@ fn auto_write_keeps_a_drag_that_a_failed_redo_ended() {
     s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
     s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.5})).unwrap();
     assert!(s.execute("edit.redo", &json!({})).is_err(), "the folder is there already");
-    let text = std::fs::read_to_string(src.join("drag.xmp")).expect("the drag was committed");
-    let written = crate::sidecar::parse_sidecar(&text, crate::crs::Target::Rendered).unwrap();
-    assert!(matches!(written.develop, Some(crate::sidecar::DevelopPatch::Full(d)) if d.light.exposure == 1.5));
+    let written = || {
+        let text = std::fs::read_to_string(src.join("drag.xmp")).expect("the drag was committed");
+        match crate::sidecar::parse_sidecar(&text, crate::crs::Target::Rendered).unwrap().develop {
+            Some(crate::sidecar::DevelopPatch::Full(d)) => d.light.exposure,
+            _ => panic!("no settings of ours"),
+        }
+    };
+    assert_eq!(written(), 1.5);
+
+    s.execute("folder.create", &json!({"parent": src, "name": "more"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 2.0})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(src.join("more").is_dir());
+    assert_eq!(written(), 2.0);
     drop(s);
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);

@@ -2784,9 +2784,11 @@ impl Session {
             }
         };
         let (trash, note) = self.trash_step(e.trash.as_ref(), true, undo_label_text(&e.label));
-        // (nor when the step leaves the sidecars alone, when its files are still to go to the Trash, or when there is no
-        // command. After the step, so that a photo whose shared sidecar the step gave to another one writes its own)
-        if e.leave_sidecars || self.skip_auto_write || self.depth == 0 {
+        let makes_folder = e.folder.as_ref().is_some_and(|f| f.on_disk && f.from.is_empty());
+        // (nor when the step leaves the sidecars alone, when its files are still to go to the Trash, when it makes a
+        // folder again, as the save below empties the log the command writes from, or when there is no command. After the
+        // step, so that a photo whose shared sidecar the step gave to another one writes its own)
+        if e.leave_sidecars || self.skip_auto_write || makes_folder || self.depth == 0 {
             self.auto_write_dragged(dragged, &left_alone);
         }
         let album_selection = self.follow_album_change(album_order, e.album_selection);
@@ -2814,10 +2816,9 @@ impl Session {
         // a folder made again (redo of New Folder): its record is written before this returns, as for
         // the command, so a stop right after leaves no folder without its row. A failure stays queued
         // for the next save, which reports it.
-        if let Some(f) = e.folder.as_ref().filter(|f| f.on_disk && f.from.is_empty())
-            && let Err(err) = self.persist_and_flush()
-        {
-            log::warn!("library: the folder {} was made again, but its record is not on disk yet: {err}", f.to);
+        if makes_folder && let Err(err) = self.persist_and_flush() {
+            let folder = e.folder.as_ref().map_or("", |f| f.to.as_str());
+            log::warn!("library: the folder {folder} was made again, but its record is not on disk yet: {err}");
         }
         Ok(noted(undo_label_text(&e.label).to_string(), note))
     }
