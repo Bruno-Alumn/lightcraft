@@ -582,7 +582,14 @@ fn added_message(what: &str, info: &Value) -> String {
         ),
         _ => crate::i18n::tr_format!("{what} merge added", what = what),
     };
-    if info["used"].is_array() && info["omitted"].is_array() { format!("{message}\n{}", inclusion_summary(info)) } else { message }
+    let included = (info["used"].is_array() && info["omitted"].is_array()).then(|| inclusion_summary(info));
+    [Some(message), included, missing_raws(info)].into_iter().flatten().collect::<Vec<_>>().join("\n")
+}
+
+/// What a merge made from the JPEGs beside its raws says about it.
+fn missing_raws(info: &Value) -> Option<String> {
+    let n = info["missingRaws"].as_array()?.len();
+    Some(crate::i18n::tr_format!("Merged from the JPEGs: raw files that could not be read: {n}", n = n))
 }
 
 fn inclusion_summary(info: &Value) -> String {
@@ -740,6 +747,9 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
                 };
                 ui.label(egui::RichText::new(txt).color(t.text_dim));
                 if let Some(why) = info["linearReason"].as_str().and_then(linear_notice) {
+                    ui.add(egui::Label::new(egui::RichText::new(why).color(t.caution)).wrap());
+                }
+                if let Some(why) = missing_raws(info) {
                     ui.add(egui::Label::new(egui::RichText::new(why).color(t.caution)).wrap());
                 }
                 if opts.is_pano() {

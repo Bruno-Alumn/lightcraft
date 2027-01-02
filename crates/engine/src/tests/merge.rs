@@ -590,6 +590,19 @@ fn a_raw_and_its_jpeg_are_merged_as_the_raw() {
     assert_eq!(job.sources.iter().map(|(id, _)| id.0).collect::<Vec<_>>(), [ids[0], ids[2]]);
     let e = s.execute("merge.panorama", &json!({"ids": ids[..2], "preview": true})).unwrap_err();
     assert!(e.to_string().contains("at least 2"), "{e}");
+    // a raw that goes missing after the merge was planned: the JPEGs are merged, and the result says why
+    let missing = job.sources[1].1.clone();
+    std::fs::remove_file(&missing).unwrap();
+    let out = job.run(&|_, _| true).unwrap();
+    assert_eq!(out.info["missingRaws"], json!([missing]));
+    assert!([ids[1], ids[3]].contains(&out.info["reference"].as_u64().unwrap()), "{}", out.info);
+    // not when only the raws were asked for, nor when a raw has no JPEG
+    for asked in [vec![ids[0], ids[2]], vec![ids[0], ids[1], ids[2]]] {
+        let (kind, finish) = crate::merge::parse("merge.hdr", &json!({})).unwrap();
+        let asked: Vec<_> = asked.into_iter().map(lightcraft_catalog::PhotoId).collect();
+        let e = s.plan_merge(kind, finish, &asked, true).unwrap().run(&|_, _| true).err().unwrap();
+        assert!(e.contains(&missing), "{e}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -983,7 +996,7 @@ fn counted_job(
         Err(format!("{path}: read"))
     });
     let sources = (0..sizes.len()).map(|i| (lightcraft_catalog::PhotoId(i as u64 + 1), format!("/photos/{i}.ARW"))).collect();
-    let job = crate::merge::MergeJob { kind, finish: Default::default(), sources, preview, read, sizes, memory: Some(known(room)) };
+    let job = crate::merge::MergeJob { kind, finish: Default::default(), sources, preview, read, sizes, images: None, memory: Some(known(room)) };
     (job, reads)
 }
 
@@ -1279,6 +1292,7 @@ fn a_jpeg_xl_is_planned_from_its_headers_and_an_unplanned_preview_decodes_one_at
         preview: Some(crate::merge::PREVIEW_EDGE),
         read: Arc::new(move |_: &str| Ok(bytes.clone())),
         sizes: vec![None; 3],
+        images: None,
         memory: None,
     };
     let (load, planned) = job(jxl).plan(known(1e12), &|_, _| true).unwrap();

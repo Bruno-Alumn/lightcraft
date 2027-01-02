@@ -123,9 +123,15 @@ pub struct MergeJob {
     /// merge is planned against its memory before a photo is decoded ([`plan_memory`]); `None`:
     /// read from the file's header when the merge starts.
     pub sizes: Vec<Option<PhotoSize>>,
+    /// The sources with the JPEG beside each raw in its place, and their sizes, when all of those were asked for too:
+    /// merged instead when a raw's file can't be read ([`MergeJob::run`]).
+    pub(crate) images: Option<Images>,
     /// The memory the merge may use; `None`: [`merge_room`] of this computer (tests set it).
     pub(crate) memory: Option<Memory>,
 }
+
+/// Sources and their sizes, as in [`MergeJob`].
+type Images = (Vec<(PhotoId, String)>, Vec<Option<PhotoSize>>);
 
 /// The memory a merge may use (bytes). An allowance based only on guessed RAM guides sizing,
 /// but cannot refuse a merge ([`MergeJob::plan`]).
@@ -280,8 +286,33 @@ impl MergeJob {
         Ok((load, sizes))
     }
 
-    /// Run the merge. `progress(fraction, stage)` returns false to cancel.
+    /// Run the merge. `progress(fraction, stage)` returns false to cancel. When a raw's file can't be read (it went
+    /// offline), the JPEGs beside the raws are merged, if all of them were asked for too; `missingRaws` in the result's
+    /// info then lists the raws that couldn't be read.
     pub fn run(&self, progress: &ProgressFn) -> std::result::Result<MergeOutput, String> {
+        let failed = match self.run_sources(progress) {
+            Err(e) if e != "cancelled" => e,
+            done => return done,
+        };
+        let Some(job) = self.as_images() else { return Err(failed) };
+        // (only a merge that failed reads them again, to tell a file that is gone from any other failure)
+        let replaced = self.sources.iter().filter(|s| !job.sources.contains(s));
+        let missing: Vec<&str> = replaced.filter(|(_, path)| (self.read)(path).is_err()).map(|(_, path)| path.as_str()).collect();
+        if missing.is_empty() {
+            return Err(failed);
+        }
+        let mut out = job.run_sources(progress)?;
+        out.info["missingRaws"] = json!(missing);
+        Ok(out)
+    }
+
+    /// This merge with the JPEGs beside its raws as the sources.
+    fn as_images(&self) -> Option<MergeJob> {
+        let (sources, sizes) = self.images.clone()?;
+        Some(MergeJob { sources, sizes, images: None, ..self.clone() })
+    }
+
+    fn run_sources(&self, progress: &ProgressFn) -> std::result::Result<MergeOutput, String> {
         if self.sources.len() < self.kind.min_photos() {
             return Err(format!("select at least {} photos", self.kind.min_photos()));
         }
@@ -950,7 +981,8 @@ impl Session {
                 )));
             }
         }
-        for id in &self.catalog.one_per_shot(ids) {
+        let frames = self.catalog.one_per_shot(ids);
+        for id in &frames {
             let p = self.catalog.photo(*id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(*id))?;
             match &p.source {
                 Source::File { path } => {
@@ -963,16 +995,28 @@ impl Session {
         if sources.len() < kind.min_photos() {
             return Err(EngineError::Other(format!("select at least {} photos to merge", kind.min_photos())));
         }
+        let images = self.catalog.as_images(&frames, &[ids, asked].concat()).filter(|images| *images != frames && images.len() >= kind.min_photos());
+        let images = images.and_then(|images| {
+            let source = |id: &PhotoId| {
+                let p = self.catalog.photo(*id)?;
+                let Source::File { path } = &p.source else { return None };
+                Some(((*id, path.clone()), PhotoSize::new(p.width, p.height, p.file_size)))
+            };
+            images.iter().map(source).collect::<Option<Images>>()
+        });
         let read: ByteReader = match &self.media.file_bytes {
             Some(r) => r.clone(),
             None => Arc::new(|path: &str| std::fs::read(path).map_err(|e| format!("{path}: {e}"))),
         };
-        Ok(MergeJob { kind, finish, sources, preview: preview.then_some(PREVIEW_EDGE), read, sizes, memory: None })
+        Ok(MergeJob { kind, finish, sources, preview: preview.then_some(PREVIEW_EDGE), read, sizes, images, memory: None })
     }
 
     /// Write a finished (non-preview) merge next to its first source, import it, select it and
     /// apply Auto Settings / the auto crop. Returns `{id, path, …info}`.
     pub fn finish_merge(&mut self, job: &MergeJob, out: MergeOutput) -> Result<Value> {
+        // the photos that were merged: the JPEGs when a raw was missing
+        let images = out.info.get("missingRaws").and_then(|_| job.as_images());
+        let job = images.as_ref().unwrap_or(job);
         let first = &job.sources.first().ok_or_else(|| EngineError::Other("nothing merged".into()))?.1;
         let output_hash = lightcraft_preview::hash_bytes(&out.dng).to_string();
         // Import deduplicates by content. Reuse an existing merge only while its live source has

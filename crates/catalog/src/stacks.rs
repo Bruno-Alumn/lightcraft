@@ -281,18 +281,33 @@ impl Catalog {
     /// TIFF with no raw) are kept.
     pub fn one_per_shot(&self, ids: &[PhotoId]) -> Vec<PhotoId> {
         let mut frames = self.one_per_file(ids);
-        let best = self.best_shot_ranks(&frames);
-        frames.retain(|&id| self.keeps_shot_rank(id, &best));
+        let shots = self.shots(&frames);
+        let best = self.best_shot_ranks(&shots, &frames);
+        frames.retain(|&id| self.keeps_shot_rank(&shots, id, &best));
         frames
+    }
+
+    /// `frames` with the live image beside each raw in its place, taken from `frames` and `asked`, for when the raws can't
+    /// be read; `None` unless every raw has one.
+    pub fn as_images(&self, frames: &[PhotoId], asked: &[PhotoId]) -> Option<Vec<PhotoId>> {
+        let all: Vec<PhotoId> = frames.iter().chain(asked).copied().collect();
+        let shots = self.shots(&all);
+        let images = self.image_shots(&shots, &all);
+        let images = frames.iter().map(|id| if self.is_raw_kind(*id) { images.get(shots.get(id)?).copied() } else { Some(*id) });
+        images.collect::<Option<Vec<PhotoId>>>().map(|ids| self.one_per_file(&ids))
     }
 
     /// The photos of `asked` that a merge of `frames` (one photo per file, as [`Catalog::bracket_sets`] gives them) was
     /// asked for in another form: those not in `frames` that are of the same file as one of them, such as a virtual
-    /// copy asked for where its photo is the frame. `frames` is left out of the result; `asked` keeps its order.
+    /// copy asked for where its photo is the frame, or of the same shot, such as the JPEG beside a raw. `frames` is left
+    /// out of the result; `asked` keeps its order.
     pub fn asked_as_frames(&self, frames: &[PhotoId], asked: &[PhotoId]) -> Vec<PhotoId> {
         let files: HashSet<&str> = frames.iter().filter_map(|id| self.file_of(*id)).collect();
+        let shots = self.shots(frames.iter().chain(asked));
+        let taken: HashSet<&Shot> = frames.iter().filter_map(|id| shots.get(id)).collect();
         let mut seen: HashSet<PhotoId> = frames.iter().copied().collect();
-        asked.iter().copied().filter(|id| self.file_of(*id).is_some_and(|path| files.contains(path)) && seen.insert(*id)).collect()
+        let same = |id: &PhotoId| self.file_of(*id).is_some_and(|path| files.contains(path)) || shots.get(id).is_some_and(|s| taken.contains(s));
+        asked.iter().copied().filter(|id| same(id) && seen.insert(*id)).collect()
     }
 
     /// The bracket sets among `ids`, an HDR merge each: every stack one of them is in (its photos, less earlier merge
@@ -322,7 +337,8 @@ impl Catalog {
                 None => loose.push(*id),
             }
         }
-        self.stacks_as_raws(&mut sets, &loose);
+        let shots = self.shots(sets.iter().flatten().chain(&loose));
+        self.stacks_as_raws(&shots, &mut sets, &loose);
         let in_stacks: HashSet<PhotoId> = sets.iter().flatten().copied().collect();
         loose.retain(|id| !in_stacks.contains(id));
         let mut timed: Vec<Timed<'_>> = loose
@@ -344,22 +360,22 @@ impl Catalog {
         timed.retain(|x| !self.is_copy(x.2) || self.file_of(x.2).is_none_or(|path| !stacked.contains(path)));
         // nor is a photo whose shot is already claimed by a stacked bracket (a raw — usable or not — claims its shot
         // against both raws and images; a stacked image claims its shot against raws)
-        let shot = |id: PhotoId| self.file_of(id).and_then(shot_of);
+        let shot = |id: PhotoId| shots.get(&id);
         let stacked_raw_shots: HashSet<_> = sets.iter().flatten().copied().filter(|id| self.is_raw_kind(*id)).filter_map(shot).collect();
         let stacked_image_shots: HashSet<_> = sets.iter().flatten().copied().filter(|id| self.is_image_kind(*id)).filter_map(shot).collect();
         timed.retain(|x| {
             let Some(of) = shot(x.2) else { return true };
             if self.is_raw_kind(x.2) {
-                !stacked_raw_shots.contains(&of) && !stacked_image_shots.contains(&of)
+                !stacked_raw_shots.contains(of) && !stacked_image_shots.contains(of)
             } else if self.is_image_kind(x.2) {
-                !stacked_raw_shots.contains(&of)
+                !stacked_raw_shots.contains(of)
             } else {
                 true
             }
         });
         // among the remaining loose photos, keep only the best form of each shot (usable raw > image > preview-only raw)
-        let best = self.best_shot_ranks(timed.iter().map(|x| &x.2));
-        timed.retain(|x| self.keeps_shot_rank(x.2, &best));
+        let best = self.best_shot_ranks(&shots, timed.iter().map(|x| &x.2));
+        timed.retain(|x| self.keeps_shot_rank(&shots, x.2, &best));
         sets.extend(self.loose_sets(timed));
         sets
     }
@@ -370,13 +386,13 @@ impl Catalog {
     /// comes first, and any shot shared across remaining stacked sets is kept once (sets that natively stayed with
     /// images keep their shots before pure-raw or rewritten sets, and earlier sets before later ones), dropping sets
     /// that fall below two frames.
-    fn stacks_as_raws(&self, sets: &mut Vec<Vec<PhotoId>>, loose: &[PhotoId]) {
+    fn stacks_as_raws(&self, shots: &Shots, sets: &mut Vec<Vec<PhotoId>>, loose: &[PhotoId]) {
         let loose = self.one_per_file(loose);
-        let raws = self.raw_shots(sets.iter().flatten().chain(&loose));
-        let images = self.image_shots(sets.iter().flatten().chain(&loose));
+        let raws = self.raw_shots(shots, sets.iter().flatten().chain(&loose));
+        let images = self.image_shots(shots, sets.iter().flatten().chain(&loose));
         let mut tagged: Vec<(Vec<PhotoId>, bool)> = Vec::with_capacity(sets.len());
         for set in sets.drain(..) {
-            let as_raws = set.iter().map(|id| if self.is_raw(*id) { Some(*id) } else { self.usable_raw_for(*id, &raws) });
+            let as_raws = set.iter().map(|id| if self.is_raw(*id) { Some(*id) } else { self.usable_raw_for(shots, *id, &raws) });
             if let Some(as_raws) = as_raws.collect::<Option<Vec<PhotoId>>>() {
                 let upgraded = self.one_per_file(&as_raws);
                 if upgraded.len() >= 2 {
@@ -385,7 +401,7 @@ impl Catalog {
                 continue;
             }
             let (upgraded, rewritten) = if set.iter().any(|id| self.is_unusable_raw(*id)) {
-                let mapped = set.iter().map(|&id| if self.is_unusable_raw(id) { self.upgrade_raw(id, &raws, &images) } else { Some(id) });
+                let mapped = set.iter().map(|&id| if self.is_unusable_raw(id) { self.upgrade_raw(shots, id, &raws, &images) } else { Some(id) });
                 match mapped.collect::<Option<Vec<PhotoId>>>() {
                     Some(photos) => (self.one_per_file(&photos), true),
                     None => (set, false),
@@ -415,7 +431,7 @@ impl Catalog {
             .filter(|x| !x.1.0.first().and_then(|id| sets_of.get(id)).is_some_and(|others| others.iter().any(|j| within(*x, *j))))
             .map(|(_, item)| item.clone())
             .collect();
-        *sets = self.dedup_stacked_shots(kept);
+        *sets = self.dedup_stacked_shots(shots, kept);
     }
 
     /// Resolve shots and files shared across stacked sets: sets that natively stayed with images keep their shots before
@@ -423,14 +439,14 @@ impl Catalog {
     /// stack doesn't reuse a shot already merged as its JPEG or steal a JPEG from an image stack, whichever order the
     /// stacks were selected in. Any set that falls below two frames is dropped (without claiming its remaining frame),
     /// and surviving sets keep their original order.
-    fn dedup_stacked_shots(&self, sets: Vec<(Vec<PhotoId>, bool)>) -> Vec<Vec<PhotoId>> {
+    fn dedup_stacked_shots(&self, shots: &Shots, sets: Vec<(Vec<PhotoId>, bool)>) -> Vec<Vec<PhotoId>> {
         let mut order: Vec<usize> = sets.iter().enumerate().filter(|(_, (_, native))| *native).map(|(i, _)| i).collect();
         order.extend(sets.iter().enumerate().filter(|(_, (_, native))| !*native).map(|(i, _)| i));
         let mut out: Vec<Option<Vec<PhotoId>>> = vec![None; sets.len()];
         let mut claimed_ids: HashSet<PhotoId> = HashSet::new();
         let mut claimed_files: HashSet<&str> = HashSet::new();
-        let mut claimed_raw_shots: HashSet<(String, String)> = HashSet::new();
-        let mut claimed_image_shots: HashSet<(String, String)> = HashSet::new();
+        let mut claimed_raw_shots: HashSet<&Shot> = HashSet::new();
+        let mut claimed_image_shots: HashSet<&Shot> = HashSet::new();
         for i in order {
             let Some((set, _)) = sets.get(i) else { continue };
             let trimmed: Vec<PhotoId> = set
@@ -440,10 +456,10 @@ impl Catalog {
                     if claimed_ids.contains(&id) || self.file_of(id).is_some_and(|path| claimed_files.contains(path)) {
                         return false;
                     }
-                    let Some(shot) = self.file_of(id).and_then(shot_of) else { return true };
+                    let Some(shot) = shots.get(&id) else { return true };
                     match self.photos.get(&id).map(|p| p.kind) {
-                        Some(MediaKind::Raw) => !claimed_raw_shots.contains(&shot) && !claimed_image_shots.contains(&shot),
-                        Some(MediaKind::Image) => !claimed_raw_shots.contains(&shot),
+                        Some(MediaKind::Raw) => !claimed_raw_shots.contains(shot) && !claimed_image_shots.contains(shot),
+                        Some(MediaKind::Image) => !claimed_raw_shots.contains(shot),
                         _ => true,
                     }
                 })
@@ -455,7 +471,7 @@ impl Catalog {
                 claimed_ids.insert(id);
                 if let Some(path) = self.file_of(id) {
                     claimed_files.insert(path);
-                    if let Some(shot) = shot_of(path) {
+                    if let Some(shot) = shots.get(&id) {
                         if self.is_raw_kind(id) {
                             claimed_raw_shots.insert(shot);
                         } else if self.is_image_kind(id) {
@@ -621,6 +637,32 @@ impl Catalog {
         self.photos.get(&id).is_some_and(|p| p.kind == MediaKind::Image && !p.deleted)
     }
 
+    /// The [`Shot`] of each raw and image among `ids` that has a file. Photos of one folder and name that were taken more
+    /// than [`SAME_SHOT`] seconds apart are different shots; one without a capture time goes with the first of them.
+    fn shots<'a>(&self, ids: impl IntoIterator<Item = &'a PhotoId>) -> Shots {
+        let mut named: HashMap<(String, String), Vec<(Option<i64>, PhotoId)>> = HashMap::new();
+        for p in ids.into_iter().filter_map(|id| self.photos.get(id)).filter(|p| p.kind != MediaKind::Video) {
+            if let Some(name) = self.file_of(p.id).and_then(shot_of) {
+                // (a date without a time tells no shots apart)
+                let at = p.captured.as_deref().filter(|t| t.trim().len() >= 16).and_then(iso_seconds);
+                named.entry(name).or_default().push((at, p.id));
+            }
+        }
+        let mut shots = Shots::new();
+        for (name, mut photos) in named {
+            photos.sort_unstable();
+            let (mut nth, mut last) = (0, None);
+            for (at, id) in photos {
+                if last.zip(at).is_some_and(|(last, at)| at - last > SAME_SHOT) {
+                    nth += 1;
+                }
+                last = at.or(last);
+                shots.insert(id, (name.clone(), nth));
+            }
+        }
+        shots
+    }
+
     /// Preference rank of a raw or image within a shot (lower wins): live before Recently Deleted, and within each:
     /// usable raw (`develops_raw`), then rendered image, then `preview_only` raw. `None` for non-photo kinds (videos).
     fn shot_rank(&self, id: PhotoId) -> Option<(bool, u8)> {
@@ -634,11 +676,11 @@ impl Catalog {
         Some((p.deleted, tier))
     }
 
-    /// The best [`Catalog::shot_rank`] present among `ids` for each shot ([`shot_of`]).
-    fn best_shot_ranks<'a>(&self, ids: impl IntoIterator<Item = &'a PhotoId>) -> HashMap<(String, String), (bool, u8)> {
-        let mut best: HashMap<(String, String), (bool, u8)> = HashMap::new();
+    /// The best [`Catalog::shot_rank`] present among `ids` for each of `shots`.
+    fn best_shot_ranks<'s, 'a>(&self, shots: &'s Shots, ids: impl IntoIterator<Item = &'a PhotoId>) -> HashMap<&'s Shot, (bool, u8)> {
+        let mut best: HashMap<&Shot, (bool, u8)> = HashMap::new();
         for &id in ids {
-            if let (Some(rank), Some(shot)) = (self.shot_rank(id), self.file_of(id).and_then(shot_of)) {
+            if let (Some(rank), Some(shot)) = (self.shot_rank(id), shots.get(&id)) {
                 best.entry(shot).and_modify(|b| *b = (*b).min(rank)).or_insert(rank);
             }
         }
@@ -646,29 +688,29 @@ impl Catalog {
     }
 
     /// Whether `id` matches the best rank in `best` for its shot (or isn't ranked / has no shot).
-    fn keeps_shot_rank(&self, id: PhotoId, best: &HashMap<(String, String), (bool, u8)>) -> bool {
-        match (self.shot_rank(id), self.file_of(id).and_then(shot_of)) {
-            (Some(rank), Some(shot)) => best.get(&shot) == Some(&rank),
+    fn keeps_shot_rank(&self, shots: &Shots, id: PhotoId, best: &HashMap<&Shot, (bool, u8)>) -> bool {
+        match (self.shot_rank(id), shots.get(&id)) {
+            (Some(rank), Some(shot)) => best.get(shot) == Some(&rank),
             _ => true,
         }
     }
 
-    /// The usable raws among `ids` by the shot ([`shot_of`]) they are of, the first one of each.
-    fn raw_shots<'a>(&self, ids: impl IntoIterator<Item = &'a PhotoId>) -> ShotMap {
+    /// The usable raws among `ids` by the shot they are of, the first one of each.
+    fn raw_shots<'s, 'a>(&self, shots: &'s Shots, ids: impl IntoIterator<Item = &'a PhotoId>) -> ShotMap<'s> {
         let mut raws = HashMap::new();
         for id in ids.into_iter().filter(|id| self.is_raw(**id)) {
-            if let Some(shot) = self.file_of(*id).and_then(shot_of) {
+            if let Some(shot) = shots.get(id) {
                 raws.entry(shot).or_insert(*id);
             }
         }
         raws
     }
 
-    /// The non-deleted images among `ids` by the shot ([`shot_of`]) they are of, the first one of each.
-    fn image_shots<'a>(&self, ids: impl IntoIterator<Item = &'a PhotoId>) -> ShotMap {
+    /// The non-deleted images among `ids` by the shot they are of, the first one of each.
+    fn image_shots<'s, 'a>(&self, shots: &'s Shots, ids: impl IntoIterator<Item = &'a PhotoId>) -> ShotMap<'s> {
         let mut images = HashMap::new();
         for id in ids.into_iter().filter(|id| self.is_live_image(**id)) {
-            if let Some(shot) = self.file_of(*id).and_then(shot_of) {
+            if let Some(shot) = shots.get(id) {
                 images.entry(shot).or_insert(*id);
             }
         }
@@ -676,19 +718,19 @@ impl Catalog {
     }
 
     /// The usable raw in `raws` that replaces `id` (an image or unusable raw of the same shot).
-    fn usable_raw_for(&self, id: PhotoId, raws: &ShotMap) -> Option<PhotoId> {
+    fn usable_raw_for(&self, shots: &Shots, id: PhotoId, raws: &ShotMap) -> Option<PhotoId> {
         let replaceable = self.is_image_kind(id) || self.is_unusable_raw(id);
-        raws.get(&replaceable.then(|| self.file_of(id).and_then(shot_of)).flatten()?).copied()
+        raws.get(shots.get(&id).filter(|_| replaceable)?).copied()
     }
 
     /// The one of `images` that photo `id` is an unusable raw beside.
-    fn image_beside(&self, id: PhotoId, images: &ShotMap) -> Option<PhotoId> {
-        images.get(&self.is_unusable_raw(id).then(|| self.file_of(id).and_then(shot_of)).flatten()?).copied()
+    fn image_beside(&self, shots: &Shots, id: PhotoId, images: &ShotMap) -> Option<PhotoId> {
+        images.get(shots.get(&id).filter(|_| self.is_unusable_raw(id))?).copied()
     }
 
     /// The usable raw in `raws`, else live image in `images`, that replaces an unusable raw `id`.
-    fn upgrade_raw(&self, id: PhotoId, raws: &ShotMap, images: &ShotMap) -> Option<PhotoId> {
-        self.usable_raw_for(id, raws).or_else(|| self.image_beside(id, images))
+    fn upgrade_raw(&self, shots: &Shots, id: PhotoId, raws: &ShotMap, images: &ShotMap) -> Option<PhotoId> {
+        self.usable_raw_for(shots, id, raws).or_else(|| self.image_beside(shots, id, images))
     }
 
     /// The files the photos of `sets` are of.
@@ -715,8 +757,17 @@ fn shot_of(path: &str) -> Option<(String, String)> {
     Some((crate::query::folder_key(&folder), stem.to_lowercase()))
 }
 
-/// Shots ([`shot_of`]) mapped to a representative photo of each.
-type ShotMap = HashMap<(String, String), PhotoId>;
+/// A raw and the JPEG beside it: what [`shot_of`] makes of their paths, and which of the shots with that name it is.
+type Shot = ((String, String), usize);
+
+/// The shot of each photo ([`Catalog::shots`]).
+type Shots = HashMap<PhotoId, Shot>;
+
+/// Shots mapped to a representative photo of each.
+type ShotMap<'s> = HashMap<&'s Shot, PhotoId>;
+
+/// The capture times of a raw and its JPEG are at most this many seconds apart (a camera gives both the same one).
+const SAME_SHOT: i64 = 2;
 
 /// A photo in a capture run: capture second, file name, id, shutter seconds, EV.
 type Timed<'a> = (i64, &'a str, PhotoId, f64, f64);
@@ -1174,6 +1225,23 @@ mod tests {
         c.apply(Op::AddStack { stack: Stack { id: of_one_shot, photos: vec![jpegs[0], tiff], collapsed: false } }).unwrap();
         assert_eq!(c.bracket_sets(&[raws[0], jpegs[0]]), Vec::<Vec<PhotoId>>::new(), "two images of one shot");
         assert_eq!(c.bracket_sets(&all), vec![raws], "its raw is still a frame of the bracket");
+    }
+
+    /// Two photos of one name that the camera took at different times (a counter that started again) are two frames.
+    #[test]
+    fn a_raw_and_a_jpeg_of_different_times_are_two_shots() {
+        let mut c = Catalog::new();
+        let raw = shot_frame(&mut c, "DSC_0001.NEF", 100, MediaKind::Raw, false, false);
+        let jpeg = shot_frame(&mut c, "DSC_0001.jpg", 100, MediaKind::Image, false, false);
+        c.apply(Op::SetCaptured { id: raw, captured: Some("2026-04-01T10:00:00".into()) }).unwrap();
+        let mut kept = Vec::new();
+        for t in [Some("2026-04-01T10:00:00.40+02:00"), None, Some("2026-04-01"), Some("2026-04-01T10:05:00")] {
+            c.apply(Op::SetCaptured { id: jpeg, captured: t.map(str::to_string) }).unwrap();
+            kept.push(c.one_per_shot(&[raw, jpeg]));
+        }
+        assert_eq!(kept, [vec![raw], vec![raw], vec![raw], vec![raw, jpeg]]);
+        assert!(c.asked_as_frames(&[raw], &[raw, jpeg]).is_empty());
+        assert_eq!(c.as_images(&[raw], &[jpeg]), None, "nor does it stand in for the raw");
     }
 
     /// A raw whose sensor data can't be decoded (`preview_only`) neither replaces a stacked JPEG bracket nor drops the

@@ -593,6 +593,7 @@
 - A raw and the JPEG beside it count as one photo in HDR, panorama and HDR panorama merges, and the raw is the one
   merged. Before, **HDR for Each Bracket Set** merged both, or failed because the two had different sizes, and took a raw
   stacked only with its JPEG for a bracket. JPEGs whose raws you didn't select are merged as before.
+  When a raw's file is missing, the JPEGs you selected beside the raws are merged instead, and the message says so.
 
 ### Cancelling HDR for Each Bracket Set always stops it
 - When you cancelled **HDR for Each Bracket Set** at the moment one of its merges finished, the next set was merged

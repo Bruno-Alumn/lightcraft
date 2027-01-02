@@ -17,7 +17,9 @@ All algorithms are our own implementations from published papers (cited in the m
   one exposure is skipped), one after the other in the activity stack. Switching libraries during a preview closes the
   merge dialog and cancels that preview.
   In every merge, a photo and its virtual copies count as one photo, and so do a raw and the JPEG beside it (the raw
-  is merged).
+  is merged). A raw and a JPEG of one name that were taken more than two seconds apart are two photos. When a raw's file
+  can't be read and the JPEG beside every raw was selected too, the JPEGs are merged and `missingRaws` in the result lists
+  the raws that couldn't be read.
   Once you start a final merge or batch, you can switch again after it finishes or cancellation completes.
 - **Commands** (CLI, MCP, control channel):
   - `merge.hdr {ids?, align=true, deghost=none|low|medium|high, autoSettings=true, stack=false, preview=false, showOverlay=false, previewPath?}`
