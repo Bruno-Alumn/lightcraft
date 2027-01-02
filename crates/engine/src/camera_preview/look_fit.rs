@@ -111,12 +111,12 @@ pub(super) fn with_pooled_tone(look: CameraLook, profile_matrix: Option<Mat3>, p
     }
 }
 
-/// `fitted`, the photo's own look, or its camera profile's `colour` if the fit was skipped or could not find a look.
-/// The profile's colour takes the look `tone_only` finds (the JPEG's tone curve; for a black-and-white JPEG, the skipped
-/// fit with the profile's colour when that finds nothing), else the profile's pooled tone curve,
-/// else the default raw one. Dropping the profile there for the neutral fallback left a NIKON D780 frame 3.7 EV under, pushed back
-/// up, at 37% of its properly exposed twin's chroma (88-99% with the profile's colour). Without a profile, `fitted` may be
-/// a partial look in the measured colour.
+/// `fitted` if available, or the result of `tone_only` when the camera profile's `colour` is available.
+/// For a standard photo with a black-and-white JPEG, the closure tries the JPEG's tone curve in the profile's colour,
+/// then [`fit_look_with`], which can fit the photo's own colour or a partial look. If the closure finds no look, use the
+/// profile's colour with its pooled tone curve or the default raw curve. Dropping the profile there for the neutral
+/// fallback left a NIKON D780 frame 3.7 EV under, pushed back up, at 37% of its properly exposed twin's chroma (88-99%
+/// with the profile's colour). Without a profile, `fitted` may be a partial look in the measured colour.
 pub(super) fn with_profile_colour(
     fitted: Option<CameraLook>,
     colour: Option<(Mat3, Option<HsvTable>)>,
